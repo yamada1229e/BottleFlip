@@ -1,0 +1,30 @@
+name: bottleflip
+description: Offline bottle flip tracking and statistics.
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  web: ^1.1.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/fonts/OFL-Noto-CJK.txt
+    - assets/images/flight-bottle.png
+    - assets/images/bottleflip-mark.png
+  fonts:
+    # Flutter's default web text styles also use this family.
+    - family: Roboto
+      fonts:
+        - asset: assets/fonts/NotoSansCJKjp-Regular.otf
