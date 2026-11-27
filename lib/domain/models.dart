@@ -1,4 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
+
+import 'backup_limits.dart';
+
+part 'backup_stream.dart';
 
 enum Outcome {
   upright,
@@ -90,7 +96,54 @@ class SensorTrace {
   final int airtimeMs, restMs;
   final List<SensorFrame> frames;
 
-  factory SensorTrace.fromJson(Json json) => SensorTrace(
+  Outcome get demoOutcome {
+    if (!isDemo) throw ArgumentError('Expected synthetic sensor data');
+    if (peakG < 1.8 || rotations < 0.6) return Outcome.excluded;
+    if (impactG < 2 || restMs < 350) return Outcome.miss;
+    if (gravityZ >= 0.8) return Outcome.upright;
+    if (gravityZ <= -0.8) return Outcome.cap;
+    return Outcome.miss;
+  }
+
+  void validateMeasurements({bool enforceFrameLimit = true}) {
+    // Broad sanity limits in g, degrees/second, turns and milliseconds.
+    const maxDuration = 120000;
+    if (!_within(peakG, 0, 256) ||
+        !_within(impactG, 0, peakG) ||
+        !_within(rotations, 0, 200) ||
+        !_within(gravityZ, -1.5, 1.5) ||
+        airtimeMs < 0 ||
+        airtimeMs > maxDuration ||
+        restMs < 0 ||
+        restMs > maxDuration) {
+      throw const FormatException('Invalid sensor measurement');
+    }
+    if (enforceFrameLimit) {
+      _checkCount(frames.length, BackupLimits.maxFramesPerRecord);
+    }
+    var previous = -1;
+    for (final frame in frames) {
+      if (frame.ms <= previous ||
+          frame.ms > maxDuration ||
+          !_within(frame.ax, -256, 256) ||
+          !_within(frame.ay, -256, 256) ||
+          !_within(frame.az, -256, 256) ||
+          !_within(frame.gx, -32000, 32000) ||
+          !_within(frame.gy, -32000, 32000) ||
+          !_within(frame.gz, -32000, 32000)) {
+        throw const FormatException('Invalid sensor frame');
+      }
+      previous = frame.ms;
+    }
+    if (frames.isNotEmpty && airtimeMs > frames.last.ms - frames.first.ms) {
+      throw const FormatException('Airtime exceeds sensor trace');
+    }
+  }
+
+  factory SensorTrace.fromJson(
+    Json json, {
+    Iterable<SensorFrame>? decodedFrames,
+  }) => SensorTrace(
     deviceId: _id(json['deviceId']),
     isDemo: json['demo'] as bool,
     peakG: _nonnegative(json['peakG']),
@@ -99,12 +152,14 @@ class SensorTrace {
     impactG: _nonnegative(json['impactG']),
     restMs: _nonnegativeInt(json['restMs']),
     gravityZ: _finite(json['gravityZ']),
-    frames: (json['frames'] as List).map(
-      (frame) => SensorFrame.fromJson(frame as List),
-    ),
+    frames:
+        decodedFrames ??
+        (json['frames'] as List).map(
+          (frame) => SensorFrame.fromJson(frame as List),
+        ),
   );
 
-  Json toJson() => {
+  Json toJson({bool includeFrames = true}) => {
     'deviceId': deviceId,
     'demo': isDemo,
     'peakG': peakG,
@@ -113,7 +168,7 @@ class SensorTrace {
     'impactG': impactG,
     'restMs': restMs,
     'gravityZ': gravityZ,
-    'frames': frames.map((frame) => frame.toJson()).toList(),
+    if (includeFrames) 'frames': frames.map((frame) => frame.toJson()).toList(),
   };
 }
 
@@ -176,7 +231,11 @@ class FlipRecord {
     corrections: history,
   );
 
-  factory FlipRecord.fromJson(Json json) => FlipRecord(
+  factory FlipRecord.fromJson(
+    Json json, {
+    Iterable<Correction>? decodedCorrections,
+    SensorTrace? decodedTrace,
+  }) => FlipRecord(
     id: _id(json['id']),
     at: DateTime.parse(json['at'] as String),
     sessionId: _id(json['sessionId']),
@@ -184,15 +243,19 @@ class FlipRecord {
     mode: CaptureMode.values.byName(json['mode'] as String),
     original: Outcome.values.byName(json['original'] as String),
     engineVersion: json['engineVersion'] as String?,
-    trace: json['trace'] == null
-        ? null
-        : SensorTrace.fromJson(json['trace'] as Json),
-    corrections: (json['corrections'] as List).map(
-      (value) => Correction.fromJson(value as Json),
-    ),
+    trace:
+        decodedTrace ??
+        (json['trace'] == null
+            ? null
+            : SensorTrace.fromJson(json['trace'] as Json)),
+    corrections:
+        decodedCorrections ??
+        (json['corrections'] as List).map(
+          (value) => Correction.fromJson(value as Json),
+        ),
   );
 
-  Json toJson() => {
+  Json toJson({bool includeSeries = true}) => {
     'id': id,
     'at': at.toUtc().toIso8601String(),
     'sessionId': sessionId,
@@ -200,8 +263,9 @@ class FlipRecord {
     'mode': mode.name,
     'original': original.name,
     'engineVersion': engineVersion,
-    'trace': trace?.toJson(),
-    'corrections': corrections.map((value) => value.toJson()).toList(),
+    if (includeSeries || trace == null) 'trace': trace?.toJson(),
+    if (includeSeries)
+      'corrections': corrections.map((value) => value.toJson()).toList(),
   };
 }
 
@@ -300,26 +364,59 @@ class FlipData {
   );
 
   static FlipData decode(String source) {
+    try {
+      return _decode(source, importing: true);
+    } on TypeError {
+      throw const FormatException('Invalid backup field type');
+    } on ArgumentError {
+      throw const FormatException('Invalid backup field value');
+    }
+  }
+
+  // Snapshots already written by v0.1.0 can exceed the new import limits.
+  static FlipData decodeStored(String source) =>
+      _decode(source, importing: false);
+
+  static FlipData _decode(String source, {required bool importing}) {
+    BackupLimits.inspect(source, importing: importing);
     final json = jsonDecode(source) as Json;
     if (json['format'] != 'bottleflip' || json['version'] != formatVersion) {
       throw const FormatException('Unsupported backup version');
     }
+    final playerItems = json['players'] as List;
+    final recordItems = json['records'] as List;
+    final pendingItems = json['pending'] as List;
+    if (importing) {
+      _checkCount(playerItems.length, BackupLimits.maxPlayers);
+      _checkCount(
+        recordItems.length + pendingItems.length,
+        BackupLimits.maxRecords,
+      );
+      _checkCount(
+        (json['preferences']['notices'] as List).length,
+        Notice.values.length,
+      );
+    }
     final players = <String, Player>{};
-    for (final value in json['players'] as List) {
+    for (final value in playerItems) {
       final player = Player.fromJson(value as Json);
+      if (importing) _checkIdLength(player.id);
       players.putIfAbsent(player.id, () => player);
     }
     final seen = <String>{};
+    final budget = _RecordBudget();
     List<FlipRecord> parseRecords(List<dynamic> items) => [
       for (final item in items)
-        if (FlipRecord.fromJson(item as Json) case final record
-            when seen.add(record.id))
+        if ((importing
+                ? budget.parse(item as Json)
+                : FlipRecord.fromJson(item as Json))
+            case final record when seen.add(record.id))
           players.containsKey(record.playerId) ? record : record.assign(null),
     ];
     return FlipData(
       players: players.values,
-      records: parseRecords(json['records'] as List),
-      pending: parseRecords(json['pending'] as List),
+      records: parseRecords(recordItems),
+      pending: parseRecords(pendingItems),
       preferences: Preferences.fromJson(json['preferences'] as Json),
     );
   }
@@ -337,6 +434,88 @@ class FlipData {
         .convert(json);
   }
 }
+
+class _RecordBudget {
+  int _frames = 0;
+  int _corrections = 0;
+
+  FlipRecord parse(Json json) {
+    final corrections = json['corrections'] as List;
+    _checkCount(corrections.length, BackupLimits.maxCorrectionsPerRecord);
+    _checkCount(
+      _corrections += corrections.length,
+      BackupLimits.maxCorrections,
+    );
+    final trace = json['trace'] as Json?;
+    if (trace != null) {
+      final frames = trace['frames'] as List;
+      _checkCount(frames.length, BackupLimits.maxFramesPerRecord);
+      _checkCount(_frames += frames.length, BackupLimits.maxFrames);
+    }
+    _checkDate(json['at'] as String);
+    for (final correction in corrections) {
+      _checkDate((correction as Json)['at'] as String);
+    }
+    final record = FlipRecord.fromJson(json);
+    record._validateImported();
+    return record;
+  }
+}
+
+extension on FlipRecord {
+  void _validateImported({bool enforceFrameLimit = true}) {
+    _checkIdLength(id);
+    _checkIdLength(sessionId);
+    _checkIdLength(playerId);
+    _checkIdLength(engineVersion);
+    final measurements = trace;
+    if (measurements != null) {
+      _checkIdLength(measurements.deviceId);
+      measurements.validateMeasurements(enforceFrameLimit: enforceFrameLimit);
+      if (engineVersion == 'demo-1' &&
+          (!measurements.isDemo || measurements.demoOutcome != original)) {
+        throw const FormatException('Inconsistent demo judgment');
+      }
+    }
+  }
+}
+
+void _checkCount(int count, int limit) {
+  if (count > limit) {
+    throw const BackupLimitException('Backup has too many entries');
+  }
+}
+
+void _checkIdLength(String? value) {
+  if (value != null && value.length > 256) {
+    throw const BackupLimitException('Backup identifier is too long');
+  }
+}
+
+final _timestamp = RegExp(
+  r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$',
+);
+
+void _checkDate(String value) {
+  final match = value.length <= 32 ? _timestamp.firstMatch(value) : null;
+  if (match == null) throw const FormatException('Invalid timestamp');
+  int part(int index) => int.parse(match[index]!);
+  final year = part(1);
+  final month = part(2);
+  final day = part(3);
+  if (month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > DateTime.utc(year, month + 1, 0).day ||
+      part(4) > 23 ||
+      part(5) > 59 ||
+      part(6) > 59) {
+    throw const FormatException('Invalid timestamp');
+  }
+}
+
+bool _within(double value, double lower, double upper) =>
+    value.isFinite && value >= lower && value <= upper;
 
 String _id(Object? value) {
   if (value is! String || value.trim().isEmpty) {

@@ -8,18 +8,37 @@ import 'package:flutter_test/flutter_test.dart';
 
 class MemoryStore implements FlipStore {
   FlipData data = FlipData();
+  FlipData? previous;
   bool failNext = false;
 
   @override
   Future<FlipData> load() async => data;
 
   @override
-  Future<void> save(FlipData value) async {
+  bool get hasPrevious => previous != null;
+
+  @override
+  FlipData loadPrevious() => previous!;
+
+  @override
+  Future<void> save(
+    FlipData value, {
+    SnapshotWrite kind = SnapshotWrite.save,
+  }) async {
     if (failNext) {
       failNext = false;
       throw StateError('Write failed');
     }
-    data = FlipData.decode(value.encode());
+    final next = FlipData.decode(value.encode());
+    switch (kind) {
+      case SnapshotWrite.save:
+        break;
+      case SnapshotWrite.restore:
+        previous = data;
+      case SnapshotWrite.undoRestore || SnapshotWrite.erase:
+        previous = null;
+    }
+    data = next;
   }
 }
 
@@ -224,4 +243,23 @@ void main() {
       throwsArgumentError,
     );
   });
+
+  test(
+    'a failed undo keeps current data and a successful undo ends the session',
+    () async {
+      await controller.savePlayer(null, 'Before', 0, 0);
+      await controller.restore(FlipData());
+      expect(controller.canUndoRestore, isTrue);
+      await controller.start(CaptureMode.offline, null);
+      store.failNext = true;
+      await expectLater(controller.undoRestore(), throwsStateError);
+      expect(controller.session, isNotNull);
+      expect(controller.players, isEmpty);
+      expect(controller.canUndoRestore, isTrue);
+      await controller.undoRestore();
+      expect(controller.session, isNull);
+      expect(controller.players.single.name, 'Before');
+      expect(controller.canUndoRestore, isFalse);
+    },
+  );
 }

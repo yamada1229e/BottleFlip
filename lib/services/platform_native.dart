@@ -1,17 +1,100 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 
-const _channel = MethodChannel('bottleflip/local');
+import '../domain/backup_limits.dart';
+import 'backup_input.dart';
+import 'snapshot.dart';
 
-Future<String?> loadSnapshot() => _channel.invokeMethod<String>('load');
-Future<bool> saveSnapshot(String snapshot, String? expected) async =>
+const _channel = MethodChannel('bottleflip/local');
+const _documents = MethodChannel('bottleflip/backup');
+
+Future<SnapshotRead> loadSnapshot() async {
+  final bytes = await _channel.invokeMethod<Uint8List>('load');
+  if (bytes == null) return const SnapshotRead(null, null);
+  try {
+    final value = utf8.decode(bytes);
+    final hasBom =
+        bytes.length >= 3 &&
+        bytes[0] == 0xef &&
+        bytes[1] == 0xbb &&
+        bytes[2] == 0xbf;
+    return SnapshotRead(value, hasBom ? bytes : value);
+  } on FormatException {
+    return SnapshotRead(null, bytes);
+  }
+}
+
+Future<bool> saveSnapshot(String snapshot, Object? expected) async =>
     await _channel.invokeMethod<bool>('save', {
       'snapshot': snapshot,
       'expected': expected,
     }) ??
     false;
 
-const supportsBackupFiles = false;
+const supportsBackupFiles = false; // Feedback logs still use the clipboard.
+const supportsBackupClipboard = true;
+const supportsPersistentStorage = false;
+Future<bool?> persistentStorage({bool request = false}) async => null;
+
 Future<void> exportJson(String json, String filename) =>
     Clipboard.setData(ClipboardData(text: json));
-Future<String?> pickBackup() async =>
-    (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+
+Future<bool> saveBackupFile(Stream<List<int>> bytes, String filename) async {
+  final path = await _documents.invokeMethod<String>('directory');
+  if (path == null) throw StateError('Backup directory missing');
+  final directory = await Directory(path).createTemp('bottleflip-export-');
+  try {
+    final file = File('${directory.path}/$filename');
+    final output = file.openWrite();
+    try {
+      await output.addStream(bytes);
+    } finally {
+      await output.close();
+    }
+    return await _documents.invokeMethod<bool>('export', file.path) ?? false;
+  } finally {
+    await directory.delete(recursive: true);
+  }
+}
+
+Future<BackupInput?> pickBackupFile() async {
+  final picked = await _documents.invokeMapMethod<String, Object?>('open');
+  if (picked == null) return null;
+  if (picked['path'] case final String path) {
+    final file = File(path);
+    return BackupInput(
+      picked['length'] as int?,
+      file.openRead,
+      release: () => _documents.invokeMethod<void>('releaseCopy', path),
+    );
+  }
+  return BackupInput(
+    picked['length'] as int?,
+    _readDocument,
+    release: () => _documents.invokeMethod<void>('close'),
+  );
+}
+
+Stream<List<int>> _readDocument() async* {
+  while (true) {
+    final chunk = await _documents.invokeMethod<Uint8List>('read');
+    if (chunk == null) return;
+    yield chunk;
+  }
+}
+
+Future<String?> pickBackup() async {
+  try {
+    return await _channel.invokeMethod<String>(
+      'pickBackup',
+      BackupLimits.maxBytes,
+    );
+  } on PlatformException catch (error) {
+    if (error.code == 'backup_limit') {
+      throw const BackupLimitException('Backup exceeds 32 MiB');
+    }
+    rethrow;
+  }
+}

@@ -450,6 +450,17 @@ Future<bool> perform(
       );
     }
     return false;
+  } on LocalSnapshotUnavailable {
+    if (context.mounted) {
+      message(
+        context,
+        context.t(
+          '保存領域を読み込めません。現在の記録をJSONに書き出して保管してください。',
+          'Local storage is unavailable. Export a JSON backup to preserve the records still open here.',
+        ),
+      );
+    }
+    return false;
   } catch (_) {
     if (context.mounted) {
       message(

@@ -53,14 +53,7 @@ class DemoJudgment implements JudgmentEngine {
   String get version => 'demo-1';
 
   @override
-  Outcome judge(SensorTrace trace) {
-    if (!trace.isDemo) throw ArgumentError('Expected synthetic sensor data');
-    if (trace.peakG < 1.8 || trace.rotations < 0.6) return Outcome.excluded;
-    if (trace.impactG < 2 || trace.restMs < 350) return Outcome.miss;
-    if (trace.gravityZ >= 0.8) return Outcome.upright;
-    if (trace.gravityZ <= -0.8) return Outcome.cap;
-    return Outcome.miss;
-  }
+  Outcome judge(SensorTrace trace) => trace.demoOutcome;
 }
 
 class DemoSensor implements SensorDevice {

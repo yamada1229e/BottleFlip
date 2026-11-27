@@ -1,8 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../domain/backup_limits.dart';
 import '../domain/models.dart';
+import '../services/backups.dart';
 import '../services/controller.dart';
 import '../services/platform.dart' as platform;
+import 'backup_dialog.dart';
 import 'design.dart';
 import 'device.dart';
 
@@ -10,33 +13,38 @@ class SettingsPage extends StatelessWidget {
   const SettingsPage(this.controller, {super.key});
   final FlipController controller;
 
-  Future<void> _restore(BuildContext context) async {
-    FlipData? backup;
-    final valid = await perform(context, () async {
-      final source = await platform.pickBackup();
-      if (source == null || source.trim().isEmpty) return;
-      try {
-        backup = FlipData.decode(source);
-      } catch (_) {
-        if (context.mounted) {
-          message(
-            context,
-            context.t(
-              '対応するBottleFlipのJSONバックアップを選んでください。',
-              'Choose a supported BottleFlip JSON backup.',
-            ),
-          );
-        }
+  Future<void> _restore(BuildContext context, {bool clipboard = false}) async {
+    final FlipData data;
+    try {
+      final imported = await readBackup(
+        clipboard: clipboard,
+        confirmLargeFile: (bytes) => confirmLargeBackup(context, bytes),
+      );
+      if (imported == null || !context.mounted) return;
+      data = imported;
+    } catch (error) {
+      if (context.mounted) {
+        message(
+          context,
+          error is BackupLimitException
+              ? context.t(
+                  'バックアップが容量・件数・階層のいずれかの上限を超えています。',
+                  'The backup exceeds the size, entry count or nesting limits.',
+                )
+              : context.t(
+                  '対応するBottleFlipのJSONバックアップを選んでください。',
+                  'Choose a supported BottleFlip JSON backup.',
+                ),
+        );
       }
-    });
-    final data = backup;
-    if (!valid || data == null || !context.mounted) return;
+      return;
+    }
     final accepted = await confirm(
       context,
       context.t('バックアップを復元', 'Restore backup'),
       context.t(
-        '現在のデータを置き換えます。復元対象は記録 ${data.records.length} 件、ユーザー ${data.players.length} 人です。',
-        'Replace the current data with ${data.records.length} records and ${data.players.length} players.',
+        '記録 ${data.records.length + data.pending.length} 件、ユーザー ${data.players.length} 人を復元します。現在のデータは1世代だけ保管します。',
+        'Restore ${data.records.length + data.pending.length} records and ${data.players.length} players. One copy of the current data is retained.',
       ),
       action: context.t('復元', 'Restore'),
     );
@@ -154,11 +162,7 @@ class SettingsPage extends StatelessWidget {
           children: [
             ListTile(
               leading: const Icon(Icons.download_rounded),
-              title: Text(
-                platform.supportsBackupFiles
-                    ? context.t('JSONバックアップを保存', 'Download JSON backup')
-                    : context.t('JSONバックアップをコピー', 'Copy JSON backup'),
-              ),
+              title: Text(context.t('JSONバックアップを保存', 'Save JSON backup')),
               subtitle: Text(
                 context.t(
                   'バックアップ形式 v${FlipData.formatVersion}',
@@ -166,19 +170,17 @@ class SettingsPage extends StatelessWidget {
                 ),
               ),
               onTap: () async {
-                final saved = await perform(
-                  context,
-                  () => platform.exportJson(
-                    controller.data.encode(pretty: true),
+                var saved = false;
+                await perform(context, () async {
+                  saved = await writeBackup(
+                    controller.data,
                     'bottleflip-backup-${controller.now.toIso8601String().split('T').first}.json',
-                  ),
-                );
+                  );
+                });
                 if (saved && context.mounted) {
                   message(
                     context,
-                    platform.supportsBackupFiles
-                        ? context.t('バックアップを書き出しました', 'Backup exported')
-                        : context.t('バックアップをコピーしました', 'Backup copied'),
+                    context.t('バックアップを書き出しました', 'Backup exported'),
                   );
                 }
               },
@@ -186,12 +188,37 @@ class SettingsPage extends StatelessWidget {
             ListTile(
               leading: const Icon(Icons.upload_rounded),
               title: Text(
-                platform.supportsBackupFiles
-                    ? context.t('JSONバックアップから復元', 'Restore from JSON backup')
-                    : context.t('コピーしたJSONから復元', 'Restore from copied JSON'),
+                context.t('JSONバックアップから復元', 'Restore from JSON backup'),
               ),
               onTap: () => _restore(context),
             ),
+            if (platform.supportsBackupClipboard)
+              ListTile(
+                leading: const Icon(Icons.paste_rounded),
+                title: Text(
+                  context.t('コピーしたJSONから復元', 'Restore from clipboard'),
+                ),
+                onTap: () => _restore(context, clipboard: true),
+              ),
+            if (controller.canUndoRestore)
+              ListTile(
+                leading: const Icon(Icons.undo_rounded),
+                title: Text(context.t('前回の復元を取り消す', 'Undo last restore')),
+                onTap: () async {
+                  final accepted = await confirm(
+                    context,
+                    context.t('前回の復元を取り消す', 'Undo last restore'),
+                    context.t(
+                      '復元前のデータに戻します。復元後に追加・編集した内容は失われます。',
+                      'Return to the data before the last restore. Changes made since then will be lost.',
+                    ),
+                  );
+                  if (accepted && context.mounted) {
+                    await perform(context, controller.undoRestore);
+                  }
+                },
+              ),
+            if (platform.supportsPersistentStorage) const _BrowserStorageTile(),
             ListTile(
               leading: const Icon(Icons.delete_outline_rounded),
               textColor: Theme.of(context).colorScheme.error,
@@ -202,8 +229,8 @@ class SettingsPage extends StatelessWidget {
                   context,
                   context.t('全データを削除', 'Delete all data'),
                   context.t(
-                    'この端末の記録、同期待ちデータ、ユーザー、設定を削除します。',
-                    'Remove records, pending sync data, players and settings from this device.',
+                    'この端末の記録、同期待ちデータ、ユーザー、設定、復元前の保管データを削除します。',
+                    'Remove records, pending sync data, players, settings and the rollback copy from this device.',
                   ),
                 );
                 if (accepted && context.mounted) {
@@ -219,7 +246,7 @@ class SettingsPage extends StatelessWidget {
           children: [
             ListTile(
               leading: const Icon(Icons.info_outline_rounded),
-              title: const Text('BottleFlip 0.1.0'),
+              title: const Text('BottleFlip 0.1.1'),
               subtitle: Text(
                 context.t(
                   'アカウント不要 · データは端末に保存',
@@ -232,6 +259,54 @@ class SettingsPage extends StatelessWidget {
       ],
     );
   }
+}
+
+class _BrowserStorageTile extends StatefulWidget {
+  const _BrowserStorageTile();
+
+  @override
+  State<_BrowserStorageTile> createState() => _BrowserStorageTileState();
+}
+
+class _BrowserStorageTileState extends State<_BrowserStorageTile> {
+  late Future<bool?> _status = platform.persistentStorage();
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<bool?>(
+    future: _status,
+    builder: (context, snapshot) {
+      final state = snapshot.data;
+      final pending = snapshot.connectionState != ConnectionState.done;
+      return ListTile(
+        leading: Icon(
+          state == true ? Icons.verified_user_outlined : Icons.storage_outlined,
+        ),
+        title: Text(context.t('ブラウザーの保存領域', 'Browser storage')),
+        subtitle: Text(
+          state == true
+              ? context.t(
+                  '永続保存が有効です。サイトデータを消去する前にバックアップしてください。',
+                  'Persistent storage is enabled. Export a backup before clearing site data.',
+                )
+              : context.t(
+                  'ブラウザーが保存データを消去することがあります。JSONの保管をおすすめします。',
+                  'The browser may clear local data. Keep a copy of your JSON backup.',
+                ),
+        ),
+        trailing: state == false
+            ? TextButton(
+                onPressed: pending
+                    ? null
+                    : () => setState(
+                        () =>
+                            _status = platform.persistentStorage(request: true),
+                      ),
+                child: Text(context.t('永続保存を許可', 'Keep data')),
+              )
+            : null,
+      );
+    },
+  );
 }
 
 class _SettingsGroup extends StatelessWidget {

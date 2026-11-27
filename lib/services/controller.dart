@@ -63,6 +63,7 @@ class FlipController extends ChangeNotifier {
   PracticeSession? session;
 
   FlipData get data => _data;
+  bool get canUndoRestore => _store.hasPrevious;
   Preferences get preferences => _data.preferences;
   List<Player> get players => _data.players;
   DateTime get now => _clock();
@@ -89,13 +90,14 @@ class FlipController extends ChangeNotifier {
   Future<void> _write(
     FlipData Function(FlipData) update, {
     bool announce = false,
+    SnapshotWrite kind = SnapshotWrite.save,
   }) {
     final work = _writes.then((_) async {
       final previous = _data;
       final next = update(previous);
       if (identical(next, previous)) return;
       try {
-        await _store.save(next);
+        await _store.save(next, kind: kind);
       } on SnapshotConflict catch (conflict) {
         _data = conflict.latest;
         if (!_disposed) notifyListeners();
@@ -239,17 +241,20 @@ class FlipController extends ChangeNotifier {
     }
   }
 
-  FlipRecord _fromCapture(SensorCapture capture, PracticeSession active) =>
-      FlipRecord(
-        id: capture.id,
-        at: capture.at,
-        sessionId: active.id,
-        playerId: active.playerId,
-        mode: active.mode,
-        original: _engine.judge(capture.trace),
-        engineVersion: _engine.version,
-        trace: capture.trace,
-      );
+  FlipRecord _fromCapture(SensorCapture capture, PracticeSession active) {
+    final trace = capture.trace;
+    trace.validateMeasurements();
+    return FlipRecord(
+      id: capture.id,
+      at: capture.at,
+      sessionId: active.id,
+      playerId: active.playerId,
+      mode: active.mode,
+      original: _engine.judge(capture.trace),
+      engineVersion: _engine.version,
+      trace: trace,
+    );
+  }
 
   Future<void> _add(FlipRecord record, {bool pending = false}) =>
       _write((data) {
@@ -374,8 +379,11 @@ class FlipController extends ChangeNotifier {
     return count;
   }
 
-  Future<void> restore(FlipData data) async {
-    await _write((_) => data);
+  Future<void> _replace(
+    FlipData Function(FlipData) update,
+    SnapshotWrite kind,
+  ) async {
+    await _write(update, kind: kind);
     session = null;
     final sensor = _sensor;
     if (sensor is DemoSensor) sensor.discardOffline();
@@ -383,7 +391,13 @@ class FlipController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> erase() => restore(FlipData());
+  Future<void> restore(FlipData data) =>
+      _replace((_) => data, SnapshotWrite.restore);
+
+  Future<void> undoRestore() =>
+      _replace((_) => _store.loadPrevious(), SnapshotWrite.undoRestore);
+
+  Future<void> erase() => _replace((_) => FlipData(), SnapshotWrite.erase);
 
   @override
   void dispose() {

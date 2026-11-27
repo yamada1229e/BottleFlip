@@ -1,46 +1,94 @@
+const root = new URL(self.registration.scope);
 const version = new URL(self.location.href).searchParams.get("version");
-const prefix = "bottleflip:" + self.registration.scope + ":";
+const prefix = "bottleflip:" + root.href + ":";
 const cacheName = prefix + version;
-const root = self.registration.scope;
 const manifestUrl = new URL("precache_manifest.json", root).href;
 const indexUrl = new URL("index.html", root).href;
+const digestPattern = /^[a-f0-9]{64}$/;
+const maxManifestBytes = 256 * 1024;
+const maxAssetBytes = 32 * 1024 * 1024;
+const maxCacheBytes = 128 * 1024 * 1024;
 
-async function cacheAsset(cache, url) {
-  let failure;
-  for (const delay of [0, 250, 800]) {
-    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-    try {
-      const response = await fetch(url, { cache: "no-cache" });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      // Materialize the body before writing so the browser can release the
-      // network stream before committing larger offline assets.
-      const body = await response.arrayBuffer();
-      const headers = new Headers(response.headers);
-      headers.delete("content-encoding");
-      headers.delete("content-length");
-      await cache.put(url, new Response(body, { headers }));
-      return;
-    } catch (error) {
-      failure = error;
+async function sha256(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function readBounded(response, limit) {
+  if (!response.ok || !response.body) throw new Error("Missing offline resource");
+  const reader = response.body.getReader();
+  const buffer = new Uint8Array(limit);
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return buffer.subarray(0, size);
+      if (value.length > limit - size) throw new Error("Offline resource is too large");
+      buffer.set(value, size);
+      size += value.length;
     }
+  } finally {
+    await reader.cancel();
+    reader.releaseLock();
   }
-  throw new Error(`Could not cache ${url}`, { cause: failure });
+}
+
+function verifiedEntries(manifest) {
+  if (manifest.version !== 2 || !Array.isArray(manifest.entries) ||
+      manifest.entries.length === 0 || manifest.entries.length > 512) {
+    throw new Error("Unsupported offline manifest");
+  }
+  const entries = new Map();
+  let total = 0;
+  for (const { url, hash, size } of manifest.entries) {
+    if (typeof url !== "string" || !/^[\w./-]+$/.test(url) ||
+        url.split("/").some(part => part === "" || part === "." || part === "..") ||
+        !digestPattern.test(hash) || typeof hash !== "string" ||
+        !Number.isSafeInteger(size) || size < 0 || size > maxAssetBytes) {
+      throw new Error("Invalid offline asset");
+    }
+    const href = new URL(url, root).href;
+    if (!href.startsWith(root.href) || href === manifestUrl || entries.has(href)) {
+      throw new Error("Unexpected offline asset URL");
+    }
+    entries.set(href, { hash, size });
+    total += size;
+    if (total > maxCacheBytes) throw new Error("Offline cache is too large");
+  }
+  if (!entries.has(indexUrl) || !entries.has(new URL("flutter_bootstrap.js", root).href)) {
+    throw new Error("Incomplete offline manifest");
+  }
+  return entries;
+}
+
+async function fetchVerified(url, { hash, size }) {
+  const response = await fetch(url, { cache: "no-store", redirect: "error" });
+  const body = await readBounded(response, size);
+  if (body.length !== size || await sha256(body) !== hash) {
+    throw new Error("Offline asset integrity check failed");
+  }
+  const headers = new Headers(response.headers);
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  return new Response(body, { headers });
 }
 
 self.addEventListener("install", event => event.waitUntil((async () => {
-  const response = await fetch(manifestUrl, { cache: "no-store" });
-  if (!response.ok) throw new Error("Missing offline asset manifest");
-  const manifest = await response.clone().json();
-  const cache = await caches.open(cacheName);
-  const assets = new Set(manifest.entries.map(({ url }) => new URL(url, root).href));
-  assets.add(indexUrl);
-  assets.delete(manifestUrl);
+  if (typeof version !== "string" || !digestPattern.test(version)) throw new Error("Invalid offline version");
+  const response = await fetch(manifestUrl, { cache: "no-store", redirect: "error" });
+  const bytes = await readBounded(response, maxManifestBytes);
+  if (await sha256(bytes) !== version) throw new Error("Offline manifest changed during installation");
+  const manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  const entries = verifiedEntries(manifest);
+  const existed = await caches.has(cacheName);
   try {
-    for (const url of assets) await cacheAsset(cache, url);
-    await cache.put(manifestUrl, response);
+    const cache = await caches.open(cacheName);
+    for (const [url, metadata] of entries) {
+      await cache.put(url, await fetchVerified(url, metadata));
+    }
+    await cache.put(manifestUrl, new Response(bytes, { headers: { "Content-Type": "application/json" } }));
   } catch (error) {
-    await caches.delete(cacheName);
-    console.error("BottleFlip offline assets could not be saved.", error, error.cause?.name, error.cause?.message);
+    if (!existed) await caches.delete(cacheName);
     throw error;
   }
 })()));
@@ -54,20 +102,22 @@ self.addEventListener("activate", event => event.waitUntil((async () => {
 
 self.addEventListener("fetch", event => {
   const request = event.request;
-  if (request.method !== "GET" || !request.url.startsWith(root)) return;
+  if (request.method !== "GET" || !request.url.startsWith(root.href)) return;
   event.respondWith((async () => {
     const cache = await caches.open(cacheName);
-    // Check for a new manifest while online and retain the active one offline.
+    // The bootstrap needs the latest manifest online to discover updates.
     if (request.url === manifestUrl) {
       try {
         const response = await fetch(request);
         if (response.ok) return response;
       } catch (_) {
-        // Offline: use the active build manifest.
+        // Offline: the installed manifest still identifies the active build.
       }
-      return (await cache.match(request)) ?? Response.error();
+      return (await cache.match(manifestUrl)) ?? Response.error();
     }
-    if (request.mode === "navigate") return (await cache.match(indexUrl)) ?? fetch(request);
-    return (await cache.match(request, { ignoreSearch: true })) ?? fetch(request);
+    const url = new URL(request.url);
+    url.search = "";
+    if (request.mode === "navigate" && url.href === root.href) url.href = indexUrl;
+    return (await cache.match(url.href)) ?? fetch(request);
   })());
 });
