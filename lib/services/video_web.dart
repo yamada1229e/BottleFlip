@@ -6,6 +6,7 @@ import 'package:web/web.dart' as web;
 
 import '../domain/models.dart';
 import 'capture_ports.dart';
+import 'clip_web.dart';
 import 'platform_web.dart' show openLocalDatabase;
 
 const recordingStore = 'recordings';
@@ -17,6 +18,17 @@ extension type _VideoRow._(JSObject _) implements JSObject {
 }
 
 VideoLibrary createVideoLibrary() => _WebVideoLibrary();
+
+void downloadVideoBlob(web.Blob blob, String filename) {
+  final url = web.URL.createObjectURL(blob);
+  final anchor = web.HTMLAnchorElement()
+    ..href = url
+    ..download = filename;
+  web.document.body?.append(anchor);
+  anchor.click();
+  anchor.remove();
+  Timer(const Duration(seconds: 30), () => web.URL.revokeObjectURL(url));
+}
 
 Future<T> _videoTransaction<T>(
   bool write,
@@ -71,6 +83,39 @@ class _WebVideoLibrary implements VideoLibrary {
   @override
   bool get supported => web.window.isSecureContext;
 
+  @override
+  bool get canCut => supported && supportsClips;
+
+  @override
+  Future<VideoEntry> cut(
+    String id,
+    String newId,
+    int startMs,
+    int endMs,
+  ) async {
+    final row = await _load(id);
+    if (row == null) throw const CaptureException(CaptureIssue.storage);
+    final source = _entry(row);
+    final blob = await renderClip(row.blob, source, startMs, endMs);
+    final clip = VideoEntry(
+      id: newId,
+      created: source.created.add(Duration(milliseconds: startMs)),
+      durationMs: endMs - startMs,
+      mime: blob.type,
+      size: blob.size,
+      width: source.width,
+      height: source.height,
+      playerId: source.playerId,
+      bottleId: source.bottleId,
+      sessionId: source.sessionId,
+      thumbnail: source.thumbnail,
+      hasAudio: source.hasAudio,
+      sourceVideoId: id,
+    );
+    await storeRecording(clip, blob);
+    return clip;
+  }
+
   VideoEntry _entry(_VideoRow row) =>
       VideoEntry.fromJson(jsonDecode(row.info) as Json);
 
@@ -121,14 +166,10 @@ class _WebVideoLibrary implements VideoLibrary {
     final row = await _load(id);
     if (row == null) throw const CaptureException(CaptureIssue.storage);
     final entry = _entry(row);
-    final url = web.URL.createObjectURL(row.blob);
-    final anchor = web.HTMLAnchorElement()
-      ..href = url
-      ..download = 'bottleflip-video-${entry.id}.${entry.extension}';
-    web.document.body?.append(anchor);
-    anchor.click();
-    anchor.remove();
-    Timer(const Duration(seconds: 30), () => web.URL.revokeObjectURL(url));
+    downloadVideoBlob(
+      row.blob,
+      'bottleflip-video-${entry.id}.${entry.extension}',
+    );
   }
 
   @override

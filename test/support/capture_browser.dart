@@ -9,6 +9,9 @@ import 'indexeddb_browser.dart' show check;
 @JS('denyTestCamera')
 external void _denyCamera(bool denied);
 
+@JS('blockTestVideoStorage')
+external void _blockVideoStorage(bool blocked);
+
 @JS('audioRequests')
 external int get _audioRequests;
 
@@ -35,10 +38,19 @@ Future<void> verifyBrowserCapture() async {
     await camera.open(const CameraOptions());
     check(camera.isOpen, 'Fake browser camera did not open');
     check(
+      camera.requestedQuality == const CameraQuality(1080, 60),
+      'Did not request FHD 60',
+    );
+    check(
       camera.actualSettings?.width != null,
       'Actual capture width was not reported',
     );
-    check(camera.frame(10) != null, 'Local video frame not available');
+    final frame = camera.frame(10);
+    check(frame != null, 'Local video frame not available');
+    check(
+      frame!.width <= 320 && frame.height <= 320,
+      'Inference frame was not separately scaled',
+    );
     check(camera.videoTypes.isNotEmpty, 'No recordable Chrome MIME type');
     step = 'starting recorder';
     await camera.beginRecording(
@@ -68,8 +80,49 @@ Future<void> verifyBrowserCapture() async {
     media.release();
     await library.favorite(video.id, true);
     check((await library.list()).single.favorite, 'Favorite not persisted');
+    step = 'exporting a separate clip';
+    final clip = await library.cut(video.id, 'fixture-clip', 230, 1000);
+    check(
+      clip.size > 0 && clip.sourceVideoId == video.id,
+      'Clip was not generated',
+    );
+    check((await library.list()).length == 2, 'Clip overwrote the source');
+    await library.delete(clip.id);
     await library.delete(video.id);
     check((await library.list()).isEmpty, 'Video deletion failed');
+    step = 'recording burned overlays';
+    check(camera.supportsOverlay, 'Chrome did not offer recording overlays');
+    await camera.beginRecording(
+      microphone: false,
+      mime: camera.videoTypes.first,
+      overlay: () => const RecordingOverlay(
+        stats: 'TEST 1 / 1',
+        boxes: [(x: .2, y: .2, width: .25, height: .4)],
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 1100));
+    step = 'saving a recording after a rejected storage write';
+    _blockVideoStorage(true);
+    try {
+      await camera.endRecording(id: 'fixture-overlay');
+      throw StateError('Expected storage failure');
+    } on CaptureException catch (error) {
+      check(
+        error.issue == CaptureIssue.storage,
+        'Rejected write was not reported',
+      );
+      check(camera.hasPendingVideo, 'Rejected write discarded the recording');
+    } finally {
+      _blockVideoStorage(false);
+    }
+    final burned = await camera.endRecording(id: 'fixture-overlay');
+    check(
+      burned.size > 0 &&
+          burned.width == video.width &&
+          burned.height == video.height,
+      'Composited recording changed the reported dimensions or was empty',
+    );
+    await library.delete(burned.id);
     await camera.close();
     check(!camera.isOpen, 'Camera did not close');
   } catch (error, stack) {

@@ -2,7 +2,13 @@ part of 'models.dart';
 
 enum MeasurementSource { camera, ble }
 
-enum ReviewReason { lowConfidence, disagreement, missingSource, lostTracking }
+enum ReviewReason {
+  lowConfidence,
+  disagreement,
+  missingSource,
+  lostTracking,
+  interrupted,
+}
 
 class MeasurementRules {
   const MeasurementRules({
@@ -171,6 +177,39 @@ class RuleChange {
   };
 }
 
+bool _smallJpeg(List<int> bytes) {
+  if (bytes.length < 15 ||
+      bytes[0] != 0xff ||
+      bytes[1] != 0xd8 ||
+      bytes[bytes.length - 2] != 0xff ||
+      bytes.last != 0xd9) {
+    return false;
+  }
+  var position = 2;
+  bool foundFrame = false;
+  while (position + 3 < bytes.length) {
+    if (bytes[position++] != 0xff) return false;
+    final marker = bytes[position++];
+    final length = bytes[position] * 256 + bytes[position + 1];
+    if (length < 2 || position + length > bytes.length) return false;
+    if (marker == 0xda) return foundFrame;
+    if (marker == 0xc0 || marker == 0xc2) {
+      if (foundFrame || length < 8 || bytes[position + 2] != 8) return false;
+      final height = bytes[position + 3] * 256 + bytes[position + 4];
+      final width = bytes[position + 5] * 256 + bytes[position + 6];
+      if (height < 1 || height > 256 || width < 1 || width > 256) return false;
+      foundFrame = true;
+    } else if (marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker != 0xc4 &&
+        marker != 0xcc) {
+      return false;
+    }
+    position += length;
+  }
+  return false;
+}
+
 class BottleProfile {
   BottleProfile({
     required this.id,
@@ -178,6 +217,7 @@ class BottleProfile {
     this.barcode,
     this.maker = '',
     this.capacityMl,
+    this.photo,
     this.favorite = false,
     this.autoTune = false,
     this.rules = MeasurementRules.defaults,
@@ -185,7 +225,7 @@ class BottleProfile {
   }) : changes = List.unmodifiable(changes);
 
   final String id, name, maker;
-  final String? barcode;
+  final String? barcode, photo;
   final int? capacityMl;
   final bool favorite, autoTune;
   final MeasurementRules rules;
@@ -202,6 +242,7 @@ class BottleProfile {
     barcode: barcode,
     maker: maker,
     capacityMl: capacityMl,
+    photo: photo,
     favorite: favorite ?? this.favorite,
     autoTune: autoTune ?? this.autoTune,
     rules: rules ?? this.rules,
@@ -214,6 +255,13 @@ class BottleProfile {
     final maker = (json['maker'] as String).trim();
     final code = json['barcode'] as String?;
     final capacity = json['capacityMl'] as int?;
+    final photo = json['photo'] as String?;
+    if (photo != null) {
+      if (photo.length > 60000) throw const FormatException('Photo too large');
+      if (!_smallJpeg(base64Decode(photo))) {
+        throw const FormatException('Invalid photo');
+      }
+    }
     final changes = json['changes'] as List;
     if (name.isEmpty ||
         name.length > 80 ||
@@ -230,6 +278,7 @@ class BottleProfile {
       maker: maker,
       barcode: code,
       capacityMl: capacity,
+      photo: photo,
       favorite: json['favorite'] as bool,
       autoTune: json['autoTune'] as bool,
       rules: MeasurementRules.fromJson(json['rules'] as Json),
@@ -243,6 +292,7 @@ class BottleProfile {
     'maker': maker,
     'barcode': barcode,
     'capacityMl': capacityMl,
+    if (photo != null) 'photo': photo,
     'favorite': favorite,
     'autoTune': autoTune,
     'rules': rules.toJson(),

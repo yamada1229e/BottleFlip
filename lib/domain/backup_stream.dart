@@ -28,6 +28,13 @@ abstract final class BackupStream {
           data.bottles,
           (bottle) => [jsonEncode(bottle.toJson())],
         ),
+      for (final item in data.journal.fields.entries)
+        item.key: _array(item.value, (row) => [jsonEncode(row)]),
+      if (data.sessions.isNotEmpty)
+        'sessions': _array(
+          data.sessions,
+          (item) => [jsonEncode(item.toJson())],
+        ),
       'records': _array(data.records, _record),
       'pending': _array(data.pending, _record),
     },
@@ -85,6 +92,8 @@ abstract final class BackupStream {
       final bottles = <String, BottleProfile>{};
       final records = <FlipRecord>[];
       final pending = <FlipRecord>[];
+      final sessions = <SessionLog>[];
+      final journal = <String, List<Json>>{};
       final seen = <String>{};
       Preferences? preferences;
       var format = false;
@@ -125,6 +134,10 @@ abstract final class BackupStream {
               }
               bottles[bottle.id] = bottle;
             });
+          case 'sessions':
+            await input.array(() async {
+              sessions.add(SessionLog.fromJson(await input.value() as Json));
+            });
           case 'records':
             hasRecords = true;
             await input.array(
@@ -135,6 +148,12 @@ abstract final class BackupStream {
             await input.array(
               () async => pending.add(await _readRecord(input)),
             );
+          case _ when ActivityJournal.sections.contains(key):
+            final rows = <Json>[];
+            await input.array(
+              () async => rows.add(await input.value() as Json),
+            );
+            journal[key] = rows;
           default:
             await input.value();
         }
@@ -167,6 +186,8 @@ abstract final class BackupStream {
         bottles: bottles.values,
         records: normalize(records),
         pending: normalize(pending),
+        sessions: _uniqueSessions(sessions),
+        journal: ActivityJournal.fromJson(journal),
         preferences: preferences!,
       );
     } on TypeError {
@@ -220,6 +241,8 @@ abstract final class BackupStream {
         case 'bottleId':
         case 'bottleName':
         case 'waterMl':
+        case 'competitor':
+        case 'turnMs':
           fields[key] = await input.value();
         default:
           await input.value();

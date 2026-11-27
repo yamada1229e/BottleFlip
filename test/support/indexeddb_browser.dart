@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:js_interop';
 
 import 'package:bottleflip/domain/models.dart';
+import 'package:bottleflip/services/platform_web.dart' show openLocalDatabase;
 import 'package:bottleflip/services/snapshot.dart';
 import 'package:bottleflip/services/storage.dart';
 import 'package:web/web.dart' as web;
@@ -16,9 +17,13 @@ Future<web.IDBDatabase> openLegacy([String? snapshot, int version = 1]) {
       return;
     }
     created = true;
-    (request.result as web.IDBDatabase)
-        .createObjectStore('snapshots')
-        .put(snapshot.toJS, 'data'.toJS);
+    final db = request.result as web.IDBDatabase;
+    db.createObjectStore('snapshots').put(snapshot.toJS, 'data'.toJS);
+    if (version >= 3) {
+      db
+          .createObjectStore('recordings')
+          .put('existing'.toJS, 'legacy-file'.toJS);
+    }
   }).toJS;
   request.onsuccess = ((web.Event _) {
     final database = request.result as web.IDBDatabase;
@@ -39,7 +44,30 @@ void check(bool passed, String message) {
   if (!passed) throw StateError(message);
 }
 
-Future<void> verifyIndexedDbUpgrade() async {
+Future<void> _checkOldVideoStore() async {
+  final db = await openLocalDatabase();
+  final transaction = db.transaction('recordings'.toJS, 'readwrite');
+  final store = transaction.objectStore('recordings');
+  final query = store.get('legacy-file'.toJS);
+  final done = Completer<void>();
+  query.onsuccess = ((web.Event _) {
+    if (!query.result.isA<JSString>() ||
+        (query.result as JSString).toDart != 'existing') {
+      transaction.abort();
+    } else {
+      store.delete('legacy-file'.toJS);
+    }
+  }).toJS;
+  transaction.onabort = ((web.Event _) {
+    done.completeError(
+      StateError('Previously saved video was lost during migration'),
+    );
+  }).toJS;
+  transaction.oncomplete = ((web.Event _) => done.complete()).toJS;
+  await done.future.timeout(const Duration(seconds: 5));
+}
+
+Future<void> verifyIndexedDbUpgrade([int previousVersion = 1]) async {
   final previous = FlipData(players: [const Player('previous', '以前', 0, 0)])
       .encode();
   final active = FlipData(players: [const Player('current', '復元済み', 0, 0)])
@@ -47,6 +75,7 @@ Future<void> verifyIndexedDbUpgrade() async {
   final size = active.length;
   final legacy = await openLegacy(
     'bottleflip-local-v2\n$size\n$active$previous',
+    previousVersion,
   );
   try {
     final store = LocalFlipStore();
@@ -64,7 +93,8 @@ Future<void> verifyIndexedDbUpgrade() async {
       store.loadPrevious().players.single.id == 'previous',
       'Undo snapshot was lost',
     );
-    for (final legacyVersion in [1, 2]) {
+    if (previousVersion >= 3) await _checkOldVideoStore();
+    for (final legacyVersion in [1, 2, 3]) {
       try {
         final reopened = await openLegacy(null, legacyVersion);
         reopened.close();

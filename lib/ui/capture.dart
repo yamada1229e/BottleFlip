@@ -6,17 +6,28 @@ import '../domain/analytics.dart';
 import '../domain/models.dart';
 import '../services/capture_ports.dart';
 import '../services/controller.dart';
+import '../services/vision.dart';
 import 'design.dart';
 import 'capture_labels.dart';
 import 'device.dart';
+import 'session_setup.dart';
 
-Future<void> openCapture(BuildContext context, FlipController controller) =>
-    Navigator.of(context)
-        .push(MaterialPageRoute<void>(builder: (_) => CapturePage(controller)));
+Future<void> openCapture(
+  BuildContext context,
+  FlipController controller, {
+  SessionDraft? initial,
+  SessionLog? replay,
+}) => Navigator.of(context).push(
+  MaterialPageRoute<void>(
+    builder: (_) => CapturePage(controller, initial: initial, replay: replay),
+  ),
+);
 
 class CapturePage extends StatefulWidget {
-  const CapturePage(this.controller, {super.key});
+  const CapturePage(this.controller, {this.initial, this.replay, super.key});
   final FlipController controller;
+  final SessionDraft? initial;
+  final SessionLog? replay;
 
   @override
   State<CapturePage> createState() => _CapturePageState();
@@ -32,6 +43,10 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
   List<CameraChoice> _choices = [];
   String? _cameraId, _bottle, _player, _format;
   CameraQuality? _quality;
+  late CapturePreference _preference;
+  late SessionDraft _draft;
+  bool _recordAtStart = false, _burnOverlay = false;
+  String? _recordingStats;
   String _facing = 'environment';
   bool _mic = false, _tracking = true, _statistics = true, _busy = false;
   bool _leave = false;
@@ -43,6 +58,12 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _preference =
+        widget.replay?.preference ?? controller.preferences.capturePreference;
+    _draft = widget.initial ?? (plan: const SessionPlan(), roster: []);
+    _player = controller.player(widget.replay?.playerId)?.id;
+    _bottle = controller.bottle(widget.replay?.bottleId)?.id;
+    _water.text = widget.replay?.waterMl?.toString() ?? '';
     WidgetsBinding.instance.addObserver(this);
     _faults = camera.faults.listen((_) {
       _recordTime.stop();
@@ -103,20 +124,36 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _openCamera() async {
-    await camera.open(
-      CameraOptions(deviceId: _cameraId, facing: _facing, quality: _quality),
-    );
+  CameraOptions get _cameraOptions =>
+      CameraOptions(deviceId: _cameraId, facing: _facing, quality: _quality);
+
+  Future<void> _refreshCamera() async {
     _previewGeneration++;
     _zoom = null;
-    _choices = await camera.devices();
-    if (!_choices.any((choice) => choice.id == _cameraId)) _cameraId = null;
     if (!camera.videoTypes.contains(_format)) {
       _format = camera.videoTypes.firstOrNull;
     }
+    try {
+      _choices = await camera.devices();
+      if (!_choices.any((choice) => choice.id == _cameraId)) _cameraId = null;
+    } on CaptureException {
+      // The selected stream still works if listing other devices fails.
+    }
   }
 
-  Future<void> _start(CaptureMode mode) async {
+  Future<void> _openCamera() async {
+    await controller.openCamera(
+      _cameraOptions,
+      reopen: camera.isOpen && controller.session == null,
+    );
+    await _refreshCamera();
+  }
+
+  Future<void> _start() async {
+    if (_draft.plan.competitive && _draft.roster.length < 2) {
+      await _editSession();
+      return;
+    }
     final text = _water.text.trim();
     final water = text.isEmpty ? null : int.tryParse(text);
     final cap = controller.bottle(_bottle)?.capacityMl ?? 100000;
@@ -130,8 +167,35 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
       );
       return;
     }
-    if (mode != CaptureMode.ble && !camera.isOpen) await _openCamera();
-    await controller.start(mode, _player, bottleId: _bottle, waterMl: water);
+    final previouslyOpen = camera.isOpen;
+    final started = await controller.startSelected(
+      _preference,
+      _player,
+      cameraOptions: _cameraOptions,
+      bottleId: _bottle,
+      waterMl: water,
+      plan: _draft.plan,
+      competitors: _draft.roster,
+    );
+    if (started == null || !mounted) return;
+    if (!previouslyOpen && camera.isOpen) await _refreshCamera();
+    if (_recordAtStart && !camera.recording) {
+      if (!camera.isOpen) await _openCamera();
+      await _toggleRecord();
+    }
+  }
+
+  Future<void> _editSession() async {
+    final result = await editSession(context, controller, _draft);
+    if (result != null && mounted) setState(() => _draft = result);
+  }
+
+  Future<void> _choose(CapturePreference? value) async {
+    if (value == null) return;
+    await controller.setPreferences(
+      (settings) => settings.copyWith(capturePreference: value),
+    );
+    if (mounted) setState(() => _preference = value);
   }
 
   Future<void> _toggleRecord() async {
@@ -152,7 +216,25 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     }
     final mime = _format;
     if (mime == null) throw const CaptureException(CaptureIssue.unavailable);
-    await camera.beginRecording(microphone: _mic, mime: mime);
+    await camera.beginRecording(
+      microphone: _mic,
+      mime: mime,
+      overlay: !_burnOverlay
+          ? null
+          : () => RecordingOverlay(
+              stats: _statistics ? _recordingStats : null,
+              boxes: [
+                if (_tracking)
+                  for (final item in controller.targets)
+                    (
+                      x: item.x,
+                      y: item.y,
+                      width: item.width,
+                      height: item.height,
+                    ),
+              ],
+            ),
+    );
     _related = controller.session;
     _videoPlayer = _player;
     _videoBottle = _bottle;
@@ -171,6 +253,35 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     );
   }
 
+  Widget _cameraInformation(BuildContext context, MediaSettings? settings) {
+    final unknown = context.t('不明', 'Unknown');
+    final name = camera.deviceLabel;
+    final requested = camera.requestedQuality;
+    final size = settings?.width != null && settings?.height != null
+        ? '${settings!.width} × ${settings.height}'
+        : unknown;
+    final fps = settings?.fps?.toStringAsFixed(1) ?? unknown;
+    final target = requested == null
+        ? unknown
+        : '${requested.height}p · ${requested.fps} FPS';
+    final sampling = controller.inferenceFps?.toStringAsFixed(1) ?? unknown;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Text(
+        [
+          name == null || name.isEmpty ? unknown : name,
+          context.t('要求 $target', 'Requested $target'),
+          context.t('実取得 $size · $fps FPS', 'Actual $size · $fps FPS'),
+          context.t('推論 $sampling FPS', 'Inference $sampling FPS'),
+          context.t(
+            '録画形式 ${_format ?? unknown}',
+            'Format ${_format ?? unknown}',
+          ),
+        ].join('\n'),
+      ),
+    );
+  }
+
   Widget? _modeHint(BuildContext context, CaptureMode mode) {
     final issue = controller.unavailable(mode);
     return issue == null ? null : Text(captureMessage(context, issue));
@@ -178,7 +289,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: controller,
+    listenable: Listenable.merge([controller, controller.previewFrames]),
     builder: (context, _) {
       final active = controller.session;
       final locked = _busy || active != null || camera.recording;
@@ -187,6 +298,19 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
           ? const <FlipRecord>[]
           : controller.data.records.where((r) => r.sessionId == active.id);
       final stats = FlipStats.from(recent);
+      final recordedSession = _related?.id ?? active?.id;
+      _recordingStats = recordedSession == null
+          ? null
+          : _overlayText(
+              context,
+              recordedSession == active?.id
+                  ? stats
+                  : FlipStats.from(
+                      controller.data.records.where(
+                        (item) => item.sessionId == recordedSession,
+                      ),
+                    ),
+            );
       final last = recent.lastOrNull;
       final zoom = camera.zoomRange;
       final quality = camera.qualityOptions;
@@ -273,47 +397,168 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                     const SizedBox(height: 12),
                     if (active != null) ...[
                       StatusPill(
-                        context.mode(active.mode),
+                        controller.currentMode == null
+                            ? context.t('一時停止', 'Paused')
+                            : context.mode(controller.currentMode!),
                         icon: Icons.sensors_rounded,
                         color: uprightColor,
                       ),
+                      Text(
+                        '${context.sessionKind(controller.activeLog!.plan.kind)} · ${controller.sessionElapsedMs ~/ 1000} s',
+                      ),
                       if (last != null) Text(context.outcome(last.outcome)),
-                      FilledButton(
-                        onPressed: _busy
-                            ? null
-                            : () => _run(() async {
-                                await controller.finish();
-                              }),
-                        child: Text(context.t('計測を終了', 'End measurement')),
+                      if (controller.currentCompetitor case final current?) ...[
+                        Text(
+                          context.t(
+                            '現在のプレイヤー ${current.name}',
+                            'Current player ${current.name}',
+                          ),
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        if (controller.activeLog!.plan.timed)
+                          Text(
+                            context.t(
+                              'ターン ${controller.turnElapsedMs ~/ 1000} 秒',
+                              'Turn ${controller.turnElapsedMs ~/ 1000} s',
+                            ),
+                          ),
+                        MatchScores(
+                          controller.activeLog!,
+                          recent,
+                          current: current,
+                        ),
+                        TextButton(
+                          onPressed: _busy
+                              ? null
+                              : () async {
+                                  if (await confirm(
+                                        context,
+                                        context.t('対戦から離脱', 'Withdraw'),
+                                        context.t(
+                                          '${current.name} の残りターンを終了します。',
+                                          'End remaining turns for ${current.name}.',
+                                        ),
+                                      ) &&
+                                      context.mounted) {
+                                    controller.forfeitTurn();
+                                  }
+                                },
+                          child: Text(context.t('プレイヤーを離脱', 'Withdraw player')),
+                        ),
+                      ],
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          OutlinedButton(
+                            onPressed: _busy
+                                ? null
+                                : (controller.manuallyPaused
+                                      ? controller.resume
+                                      : controller.pause),
+                            child: Text(
+                              controller.manuallyPaused
+                                  ? context.t('再開', 'Resume')
+                                  : context.t('一時停止', 'Pause'),
+                            ),
+                          ),
+                          FilledButton(
+                            onPressed: _busy
+                                ? null
+                                : () => _run(() async {
+                                    await controller.finish();
+                                  }),
+                            child: Text(context.t('計測を終了', 'End measurement')),
+                          ),
+                        ],
                       ),
                     ] else ...[
-                      for (final mode in const [
-                        CaptureMode.camera,
-                        CaptureMode.ble,
-                        CaptureMode.hybrid,
-                      ])
-                        ListTile(
-                          leading: Icon(
-                            mode == CaptureMode.ble
-                                ? Icons.bluetooth
-                                : Icons.videocam_outlined,
-                          ),
-                          title: Text(context.mode(mode)),
-                          subtitle: _modeHint(context, mode),
-                          enabled:
-                              !locked && controller.unavailable(mode) == null,
-                          onTap: locked || controller.unavailable(mode) != null
-                              ? null
-                              : () => _run(() => _start(mode)),
-                        ),
-                      TextButton.icon(
-                        onPressed: locked
-                            ? null
-                            : () => openDevice(context, controller),
-                        icon: const Icon(Icons.bluetooth),
-                        label: Text(context.t('BLE デバイス', 'BLE device')),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(context.sessionKind(_draft.plan.kind)),
+                        trailing: const Icon(Icons.tune),
+                        onTap: locked ? null : _editSession,
                       ),
+                      RadioGroup<CapturePreference>(
+                        groupValue: _preference,
+                        onChanged: (value) =>
+                            unawaited(_run(() => _choose(value))),
+                        child: Column(
+                          children: [
+                            for (final value in CapturePreference.values)
+                              RadioListTile<CapturePreference>(
+                                contentPadding: EdgeInsets.zero,
+                                value: value,
+                                enabled: !locked,
+                                title: Text(context.capturePreference(value)),
+                                subtitle: switch (value) {
+                                  CapturePreference.automatic => Text(
+                                    context.t(
+                                      '使える計測元を選びます。カメラだけでも開始できます。',
+                                      'Uses the ready inputs. Camera alone is enough.',
+                                    ),
+                                  ),
+                                  CapturePreference.camera => _modeHint(
+                                    context,
+                                    CaptureMode.camera,
+                                  ),
+                                  CapturePreference.ble => _modeHint(
+                                    context,
+                                    CaptureMode.ble,
+                                  ),
+                                  CapturePreference.hybrid => _modeHint(
+                                    context,
+                                    CaptureMode.hybrid,
+                                  ),
+                                },
+                              ),
+                          ],
+                        ),
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        value: _recordAtStart,
+                        onChanged: locked || !camera.supportsVideo
+                            ? null
+                            : (value) => setState(() => _recordAtStart = value),
+                        title: Text(
+                          context.t('開始時に録画する', 'Record when starting'),
+                        ),
+                      ),
+                      FilledButton.icon(
+                        onPressed: locked ? null : () => _run(_start),
+                        icon: const Icon(Icons.play_arrow_rounded),
+                        label: Text(context.t('計測を開始', 'Start measurement')),
+                      ),
+                      if (controller.lastSession case final result?) ...[
+                        Text(
+                          context.t('セッション結果', 'Session result'),
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        Text(
+                          context.t(
+                            '${context.sessionKind(result.plan.kind)} · ${result.elapsedMs ~/ 1000} 秒',
+                            '${context.sessionKind(result.plan.kind)} · ${result.elapsedMs ~/ 1000} s',
+                          ),
+                        ),
+                        if (result.plan.competitive)
+                          MatchScores(result, controller.data.records)
+                        else
+                          Text(
+                            context.t(
+                              '${FlipStats.from(controller.data.records.where((item) => item.sessionId == result.id)).successes} 回成功',
+                              '${FlipStats.from(controller.data.records.where((item) => item.sessionId == result.id)).successes} successes',
+                            ),
+                          ),
+                      ],
                     ],
+                    TextButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => openDevice(context, controller),
+                      icon: const Icon(Icons.bluetooth),
+                      label: Text(context.t('BLE デバイス', 'BLE device')),
+                    ),
                   ],
                 ),
               ),
@@ -323,6 +568,29 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     SectionHeading(context.t('カメラと動画', 'Camera & video')),
+                    if (controller.hasCameraModel)
+                      Text(
+                        controller.modelLoading
+                            ? context.t(
+                                '端末内モデルを準備中',
+                                'Preparing on-device model',
+                              )
+                            : controller.modelReady
+                            ? context.t('端末内モデル準備済み', 'On-device model ready')
+                            : context.t(
+                                '端末内モデルは計測開始時に準備します',
+                                'The on-device model loads when measurement starts',
+                              ),
+                      ),
+                    if (active != null &&
+                        (controller.currentMode == CaptureMode.camera ||
+                            controller.currentMode == CaptureMode.hybrid))
+                      Text(
+                        context.t(
+                          'カメラを横から固定し、着地面と直立したボトルを映してから投げてください。',
+                          'Keep the camera fixed at the side and show the landing surface and upright bottle before flipping.',
+                        ),
+                      ),
                     if (camera.unavailable case final issue?)
                       Text(captureMessage(context, issue))
                     else ...[
@@ -377,7 +645,14 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                                 ),
                         ),
                       OutlinedButton(
-                        onPressed: locked ? null : () => _run(_openCamera),
+                        onPressed:
+                            _busy ||
+                                camera.recording ||
+                                active != null &&
+                                    camera.isOpen &&
+                                    controller.modelReady
+                            ? null
+                            : () => _run(_openCamera),
                         child: Text(
                           camera.isOpen
                               ? context.t('カメラ設定を適用', 'Apply camera settings')
@@ -386,7 +661,11 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                       ),
                       if (camera.isOpen) ...[
                         AspectRatio(
-                          aspectRatio: 16 / 9,
+                          aspectRatio:
+                              settings?.width != null &&
+                                  settings?.height != null
+                              ? settings!.width! / settings.height!
+                              : 16 / 9,
                           child: ClipRRect(
                             borderRadius: BorderRadius.circular(12),
                             child: Stack(
@@ -402,6 +681,16 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                                     ),
                                   ),
                                 ),
+                                if (_tracking && controller.targets.isNotEmpty)
+                                  Positioned.fill(
+                                    child: IgnorePointer(
+                                      child: CustomPaint(
+                                        painter: _TrackingBoxes(
+                                          controller.targets,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                                 if (_tracking)
                                   Positioned(
                                     left: 8,
@@ -428,7 +717,12 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                                     top: 8,
                                     left: 8,
                                     child: StatusPill(
-                                      '${context.t('録画中', 'REC')} ${_recordTime.elapsed.inSeconds} s',
+                                      camera.recordingActive
+                                          ? '${context.t('録画中', 'REC')} ${_recordTime.elapsed.inSeconds} s'
+                                          : context.t(
+                                              '保存できます',
+                                              'Ready to save',
+                                            ),
                                       color: attemptsColor,
                                       icon: Icons.fiber_manual_record,
                                     ),
@@ -446,16 +740,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                             ),
                           ),
                         ),
-                        if (settings != null)
-                          Text(
-                            [
-                              if (settings.width != null &&
-                                  settings.height != null)
-                                '${settings.width} × ${settings.height}',
-                              if (settings.fps != null)
-                                '${settings.fps!.toStringAsFixed(1)} FPS',
-                            ].join(' · '),
-                          ),
+                        _cameraInformation(context, settings),
                         if (quality.isNotEmpty)
                           DropdownButtonFormField<CameraQuality>(
                             decoration: InputDecoration(
@@ -479,11 +764,15 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                                   ),
                                 ),
                             ],
+                            key: ValueKey((_previewGeneration, _quality)),
+                            initialValue: _quality,
                             onChanged: locked
                                 ? null
                                 : (value) => _run(() async {
-                                    _quality = value;
-                                    await _openCamera();
+                                    await camera.setQuality(value);
+                                    if (mounted) {
+                                      setState(() => _quality = value);
+                                    }
                                   }),
                           ),
                         if (zoom != null && zoom.$1 < zoom.$2)
@@ -545,6 +834,19 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                                   : context.t('録画を開始', 'Start recording'),
                             ),
                           ),
+                          if (camera.hasPendingVideo)
+                            TextButton.icon(
+                              onPressed: _busy
+                                  ? null
+                                  : () => _run(camera.downloadPendingVideo),
+                              icon: const Icon(Icons.download_outlined),
+                              label: Text(
+                                context.t(
+                                  '録画を直接ファイルに保存',
+                                  'Download the stopped recording',
+                                ),
+                              ),
+                            ),
                         ] else
                           Text(
                             context.t(
@@ -573,6 +875,27 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                           onChanged: (value) =>
                               setState(() => _statistics = value),
                         ),
+                        if (camera.supportsOverlay)
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            value: _burnOverlay,
+                            title: Text(
+                              context.t(
+                                '表示を録画に焼き込む',
+                                'Burn visible overlays into recording',
+                              ),
+                            ),
+                            subtitle: Text(
+                              context.t(
+                                '高解像度では処理負荷が増えます。',
+                                'High resolutions increase processing load.',
+                              ),
+                            ),
+                            onChanged: _busy || camera.recording
+                                ? null
+                                : (value) =>
+                                      setState(() => _burnOverlay = value),
+                          ),
                         TextButton(
                           onPressed: locked ? null : () => _run(camera.close),
                           child: Text(context.t('カメラを閉じる', 'Close camera')),
@@ -588,4 +911,32 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
       );
     },
   );
+}
+
+class _TrackingBoxes extends CustomPainter {
+  const _TrackingBoxes(this.targets);
+  final List<TrackedBottle> targets;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final border = Paint()
+      ..color = uprightColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2;
+    for (final target in targets) {
+      canvas.drawRect(
+        Rect.fromLTWH(
+          target.x * size.width,
+          target.y * size.height,
+          target.width * size.width,
+          target.height * size.height,
+        ),
+        border,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_TrackingBoxes oldDelegate) =>
+      oldDelegate.targets != targets;
 }

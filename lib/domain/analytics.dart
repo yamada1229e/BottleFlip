@@ -1,8 +1,11 @@
 import 'dart:math' as math;
 
+import 'competition.dart' show winnerOf;
 import 'models.dart';
 
-enum Period { day, week, month, all }
+part 'achievement_catalog.dart';
+
+enum Period { day, week, month, year, all }
 
 DateTime dayOf(DateTime at) {
   final local = at.toLocal();
@@ -18,6 +21,7 @@ DateTime? startOf(Period period, DateTime now) {
     Period.day => today,
     Period.week => offsetDay(today, 1 - today.weekday),
     Period.month => DateTime(today.year, today.month),
+    Period.year => DateTime(today.year),
     Period.all => null,
   };
 }
@@ -28,6 +32,7 @@ DateTime? endOf(Period period, DateTime now) {
     Period.day => offsetDay(start!, 1),
     Period.week => offsetDay(start!, 7),
     Period.month => DateTime(start!.year, start.month + 1),
+    Period.year => DateTime(start!.year + 1),
     Period.all => null,
   };
 }
@@ -61,6 +66,9 @@ class FlipStats {
 
   int get successes => upright + caps;
   double get rate => attempts == 0 ? 0 : successes / attempts;
+  double get uprightRate => attempts == 0 ? 0 : upright / attempts;
+  double get capRate => attempts == 0 ? 0 : caps / attempts;
+  int get misses => attempts - successes;
 
   void add(Outcome outcome) {
     if (!outcome.isAttempt) return;
@@ -88,23 +96,62 @@ enum AchievementMetric {
   successes,
   streak,
   caps,
-  capStreak;
+  capStreak,
+  upright,
+  attempts,
+  practiceDays,
+  practiceChain,
+  completedSessions,
+  matchesPlayed,
+  matchWins,
+  distinctBottles,
+  waterVolumes,
+  videos,
+  clips;
 
-  int value(FlipStats stats) => switch (this) {
-    successes => stats.successes,
-    streak => stats.best,
-    caps => stats.caps,
-    capStreak => stats.bestCap,
-  };
+  int value(FlipStats stats, [Map<AchievementMetric, int> extra = const {}]) =>
+      switch (this) {
+        successes => stats.successes,
+        streak => stats.best,
+        caps => stats.caps,
+        capStreak => stats.bestCap,
+        upright => stats.upright,
+        attempts => stats.attempts,
+        _ => extra[this] ?? 0,
+      };
 }
 
 class BadgeDefinition {
-  const BadgeDefinition(this.name, this.metric, this.goal, this.metal);
+  const BadgeDefinition(
+    this.name,
+    this.metric,
+    this.goal,
+    this.metal, {
+    this.secret = false,
+  });
 
   final String name;
   final AchievementMetric metric;
   final int goal;
   final int metal;
+  final bool secret;
+  String get id => name;
+  BadgeCategory get category => secret
+      ? BadgeCategory.secret
+      : switch (metric) {
+          AchievementMetric.successes ||
+          AchievementMetric.upright => BadgeCategory.landing,
+          AchievementMetric.caps ||
+          AchievementMetric.capStreak => BadgeCategory.cap,
+          AchievementMetric.streak => BadgeCategory.streak,
+          AchievementMetric.matchesPlayed ||
+          AchievementMetric.matchWins => BadgeCategory.versus,
+          AchievementMetric.distinctBottles ||
+          AchievementMetric.waterVolumes => BadgeCategory.bottle,
+          AchievementMetric.videos ||
+          AchievementMetric.clips => BadgeCategory.video,
+          _ => BadgeCategory.practice,
+        };
 }
 
 const badgeDefinitions = [
@@ -128,6 +175,7 @@ const badgeDefinitions = [
   BadgeDefinition('CAP TRIPLE', AchievementMetric.capStreak, 3, 3),
   BadgeDefinition('CAP MASTER', AchievementMetric.capStreak, 5, 4),
   BadgeDefinition('CAP GOD', AchievementMetric.capStreak, 10, 5),
+  ..._newBadges,
 ];
 
 class BadgeProgress {
@@ -139,24 +187,108 @@ class BadgeProgress {
   bool get unlocked => unlockedAt != null;
 }
 
-List<BadgeProgress> achievements(Iterable<FlipRecord> records) {
-  final stats = FlipStats();
+List<BadgeProgress> achievements(
+  Iterable<FlipRecord> records, {
+  Iterable<SessionLog> sessions = const [],
+  Iterable<VideoCredit> videos = const [],
+  Iterable<FlipRecord>? matchRecords,
+  String? player,
+  bool unassigned = false,
+}) {
+  final activity = _AchievementActivity();
   final remaining = badgeDefinitions.toSet();
   final dates = <BadgeDefinition, DateTime>{};
-  for (final record in ordered(records)) {
-    stats.add(record.outcome);
+  final rows = ordered(records);
+  final events = <(DateTime, void Function())>[];
+  final bySession = <String, List<FlipRecord>>{};
+  if (sessions.any((item) => item.plan.competitive && item.ended != null)) {
+    for (final item in matchRecords ?? rows) {
+      if (item.competitorId != null) {
+        bySession.putIfAbsent(item.sessionId, () => []).add(item);
+      }
+    }
+  }
+  for (final item in sessions) {
+    final ended = item.ended;
+    if (ended == null || item.end != SessionEnd.completed) continue;
+    if (item.plan.competitive) {
+      final includes = item.competitors.any(
+        (member) =>
+            !item.forfeits.contains(member.id) &&
+            (unassigned
+                ? member.playerId == null
+                : player == null || member.playerId == player),
+      );
+      if (!includes) continue;
+      final winner = winnerOf(item, bySession[item.id] ?? const []);
+      events.add((
+        ended,
+        () {
+          activity.count(AchievementMetric.matchesPlayed);
+          if (winner != null &&
+              (unassigned
+                  ? winner.playerId == null
+                  : player == null || winner.playerId == player)) {
+            activity.count(AchievementMetric.matchWins);
+          }
+        },
+      ));
+    } else if (unassigned
+        ? item.playerId == null
+        : player == null || item.playerId == player) {
+      events.add((
+        ended,
+        () => activity.count(AchievementMetric.completedSessions),
+      ));
+    }
+  }
+  for (final item in videos) {
+    if (unassigned
+        ? item.playerId == null
+        : player == null || item.playerId == player) {
+      events.add((
+        item.at,
+        () => activity.count(
+          item.clip ? AchievementMetric.clips : AchievementMetric.videos,
+        ),
+      ));
+    }
+  }
+  events.sort((a, b) => a.$1.compareTo(b.$1));
+  void check(DateTime at) {
     remaining.removeWhere((badge) {
-      if (badge.metric.value(stats) < badge.goal) return false;
-      dates[badge] = record.at;
+      if (badge.metric.value(activity.stats, activity.extra) < badge.goal) {
+        return false;
+      }
+      dates[badge] = at;
       return true;
     });
+  }
+
+  var cursor = 0;
+  for (final row in rows) {
+    while (cursor < events.length && !events[cursor].$1.isAfter(row.at)) {
+      final (at, update) = events[cursor++];
+      update();
+      check(at);
+    }
+    activity.record(row);
+    check(row.at);
     if (remaining.isEmpty) break;
+  }
+  while (cursor < events.length && remaining.isNotEmpty) {
+    final (at, update) = events[cursor++];
+    update();
+    check(at);
   }
   return [
     for (final badge in badgeDefinitions)
       BadgeProgress(
         badge,
-        math.min(badge.goal, badge.metric.value(stats)),
+        math.min(
+          badge.goal,
+          badge.metric.value(activity.stats, activity.extra),
+        ),
         dates[badge],
       ),
   ];
@@ -191,13 +323,17 @@ List<TrendPoint> trend(
         local.hour ~/ 3 * 3,
       ),
       Period.week || Period.month => dayOf(local),
-      Period.all => DateTime(local.year, local.month),
+      Period.year || Period.all => DateTime(local.year, local.month),
     };
   }
 
   if (period == Period.day) {
     for (var hour = 0; hour < 24; hour += 3) {
       buckets[DateTime(start!.year, start.month, start.day, hour)] = [0, 0];
+    }
+  } else if (period == Period.year) {
+    for (var month = 1; month <= 12; month++) {
+      buckets[DateTime(start!.year, month)] = [0, 0];
     }
   } else if (start != null) {
     for (var date = start; date.isBefore(end!); date = offsetDay(date, 1)) {

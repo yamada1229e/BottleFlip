@@ -67,6 +67,9 @@ extension DesignContext on BuildContext {
     Notice.achievement => t('実績解除', 'Achievement unlocked'),
     Notice.lowBattery => t('バッテリー低下', 'Low battery'),
     Notice.disconnected => t('センサー接続切断', 'Sensor disconnected'),
+    Notice.goal => t('目標を達成しました', 'Goal reached'),
+    Notice.schedule => t('練習予定の時間です', 'Scheduled practice'),
+    Notice.match => t('対戦が終了しました', 'Match finished'),
     Notice.synced => t('同期完了', 'Sync complete'),
   };
 
@@ -74,6 +77,7 @@ extension DesignContext on BuildContext {
     Period.day => t('今日', 'Day'),
     Period.week => t('今週', 'Week'),
     Period.month => t('今月', 'Month'),
+    Period.year => t('今年', 'Year'),
     Period.all => t('全期間', 'All time'),
   };
 
@@ -107,6 +111,38 @@ extension DesignContext on BuildContext {
         'キャップ $goal 回連続成功',
         '$goal cap landings in a row',
       ),
+      AchievementMetric.upright => t('通常着地 $goal 回', '$goal upright landings'),
+      AchievementMetric.attempts => t('累計 $goal 回挑戦', '$goal total attempts'),
+      AchievementMetric.practiceDays => t(
+        '$goal 日練習する',
+        'Practise on $goal days',
+      ),
+      AchievementMetric.practiceChain => t(
+        '$goal 日連続で練習',
+        'Practise $goal days in a row',
+      ),
+      AchievementMetric.completedSessions => t(
+        '$goal セッションを完了',
+        'Complete $goal sessions',
+      ),
+      AchievementMetric.matchesPlayed => t(
+        '$goal 対戦を完了',
+        'Complete $goal matches',
+      ),
+      AchievementMetric.matchWins => t(
+        '$goal 対戦で単独優勝',
+        'Win $goal matches outright',
+      ),
+      AchievementMetric.distinctBottles => t(
+        '$goal 種類のボトルで計測',
+        'Measure with $goal different bottles',
+      ),
+      AchievementMetric.waterVolumes => t(
+        '$goal 種類の水量で計測',
+        'Measure with $goal different water amounts',
+      ),
+      AchievementMetric.videos => t('$goal 件録画を保存', 'Save $goal recordings'),
+      AchievementMetric.clips => t('$goal 件の成功場面を保存', 'Save $goal clips'),
     };
   }
 }

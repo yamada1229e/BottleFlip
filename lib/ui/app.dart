@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../domain/models.dart';
+import '../services/app_features.dart' as platform;
 import '../services/controller.dart';
 import 'achievements.dart';
 import 'capture_labels.dart';
@@ -47,6 +48,9 @@ class _ShellState extends State<_Shell> {
   final _pages = PageStorageBucket();
   late final StreamSubscription<AppEvent> _events;
   late final Timer _clock;
+  late final StreamSubscription<void> _pwa;
+  bool _updateShown = false;
+  int _badgeCount = 0;
   int _tab = 0;
   bool _unassigned = false;
   bool _syncNoticeQueued = false;
@@ -55,18 +59,68 @@ class _ShellState extends State<_Shell> {
   void initState() {
     super.initState();
     _events = widget.controller.events.listen(_showEvent);
-    _clock = Timer.periodic(const Duration(minutes: 1), (_) => setState(() {}));
+    platform.enableSound(widget.controller.preferences.sounds.isNotEmpty);
+    platform.setAppBadge(0);
+    _pwa = platform.pwaChanges().listen((_) => _showUpdate());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _showUpdate();
+      if (mounted) unawaited(widget.controller.checkPracticeReminders());
+    });
+    _clock = Timer.periodic(const Duration(seconds: 30), (_) {
+      setState(() {});
+      unawaited(widget.controller.checkPracticeReminders());
+    });
   }
 
   @override
   void dispose() {
     _events.cancel();
     _clock.cancel();
+    _pwa.cancel();
     super.dispose();
+  }
+
+  void _showUpdate() {
+    if (!mounted || _updateShown || !platform.pwaInfo().updateReady) return;
+    _updateShown = true;
+    message(
+      context,
+      context.t(
+        '新しいバージョンの準備ができました。作業を保存してから開き直してください。',
+        'An update is ready. Save your work before reopening BottleFlip.',
+      ),
+    );
   }
 
   void _showEvent(AppEvent event) {
     if (!mounted) return;
+    if (event.sound case final sound?) platform.playSound(sound);
+    if ({
+      Notice.achievement,
+      Notice.goal,
+      Notice.schedule,
+      Notice.match,
+    }.contains(event.notice)) {
+      _badgeCount = (_badgeCount + 1).clamp(0, 99);
+      platform.setAppBadge(_badgeCount);
+    }
+    if (event.modeChanged) {
+      final mode = event.activeMode;
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      message(
+        context,
+        mode == null
+            ? context.t(
+                '計測を一時停止しました。計測元を確認してください。',
+                'Measurement paused. Check the available inputs.',
+              )
+            : context.t(
+                '計測方式を${context.mode(mode)}に変更しました',
+                'Switched to ${context.mode(mode)}.',
+              ),
+      );
+      return;
+    }
     if (event.interruption case final issue?) {
       message(context, captureMessage(context, issue));
       return;
@@ -93,11 +147,14 @@ class _ShellState extends State<_Shell> {
     }
     if (event.notice != Notice.achievement) {
       if (event.notice case final notice?) {
-        message(context, context.notice(notice));
+        final summary = context.notice(notice);
+        message(
+          context,
+          event.detail == null ? summary : '$summary · ${event.detail}',
+        );
       }
       return;
     }
-    if (_tab == 0 && widget.controller.session != null) return;
     final badges = event.badges;
     final first = badges.first;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -127,6 +184,10 @@ class _ShellState extends State<_Shell> {
   }
 
   void _navigate(int tab, {bool unassigned = false}) => setState(() {
+    if (tab == 0 || tab == 3) {
+      _badgeCount = 0;
+      platform.setAppBadge(0);
+    }
     _tab = tab;
     _unassigned = unassigned;
   });

@@ -2,12 +2,17 @@ import 'package:material_ui/material_ui.dart';
 
 import '../domain/backup_limits.dart';
 import '../domain/models.dart';
+import '../services/app_features.dart' as features;
 import '../services/backups.dart';
 import '../services/controller.dart';
 import '../services/platform.dart' as platform;
 import 'backup_dialog.dart';
 import 'design.dart';
 import 'bottles.dart';
+import 'competition_pages.dart';
+import 'goals_page.dart';
+import 'planner.dart';
+import 'pwa_controls.dart';
 import 'videos.dart';
 import 'device.dart';
 
@@ -117,6 +122,26 @@ class SettingsPage extends StatelessWidget {
             ),
           ],
         ),
+        const SizedBox(height: 14),
+        _SettingsGroup(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.history),
+              title: Text(context.t('セッション履歴', 'Session history')),
+              onTap: () => openTraining(context, controller),
+            ),
+            ListTile(
+              leading: const Icon(Icons.track_changes),
+              title: Text(context.t('目標', 'Goals')),
+              onTap: () => openGoals(context, controller),
+            ),
+            ListTile(
+              leading: const Icon(Icons.event_outlined),
+              title: Text(context.t('練習予定', 'Practice calendar')),
+              onTap: () => openPlanner(context, controller),
+            ),
+          ],
+        ),
         const SizedBox(height: 22),
         SectionHeading(context.t('アプリの表示', 'App display')),
         _SettingsGroup(
@@ -176,8 +201,35 @@ class SettingsPage extends StatelessWidget {
                   ),
               ],
             ),
+            ExpansionTile(
+              leading: const Icon(Icons.volume_up_outlined),
+              title: Text(context.t('効果音', 'Sound effects')),
+              children: [
+                for (final sound in AppSound.values)
+                  SwitchListTile(
+                    title: Text(
+                      sound == AppSound.achievement
+                          ? context.t('実績解除', 'Badge unlocked')
+                          : context.t('対戦勝利', 'Match victory'),
+                    ),
+                    value: settings.sounds.contains(sound),
+                    onChanged: (selected) async {
+                      final changed = {...settings.sounds};
+                      selected ? changed.add(sound) : changed.remove(sound);
+                      final ok = await perform(
+                        context,
+                        () => controller.setPreferences(
+                          (p) => p.copyWith(sounds: changed),
+                        ),
+                      );
+                      if (ok) features.enableSound(changed.isNotEmpty);
+                    },
+                  ),
+              ],
+            ),
           ],
         ),
+        const PwaControls(),
         const SizedBox(height: 22),
         SectionHeading(context.t('データ管理', 'Data management')),
         _SettingsGroup(

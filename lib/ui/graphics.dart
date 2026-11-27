@@ -257,20 +257,50 @@ class _FlightStage extends CustomPainter {
 }
 
 class ActivityRings extends StatelessWidget {
-  const ActivityRings(this.stats, {super.key});
+  const ActivityRings(
+    this.stats, {
+    this.targets,
+    this.showCenter = true,
+    super.key,
+  });
   final FlipStats stats;
+  final GoalTargets? targets;
+  final bool showCenter;
 
   @override
   Widget build(BuildContext context) {
     final attempts = stats.attempts;
-    final rates = [
-      attempts == 0 ? 0.0 : 1.0,
-      attempts == 0 ? 0.0 : stats.upright / attempts,
-      attempts == 0 ? 0.0 : stats.caps / attempts,
-    ];
-    final percentage = (stats.rate * 100).round();
+    final target = targets;
+    double ratio(int value, int total) =>
+        total == 0 ? 0.0 : (value / total).clamp(0, 1);
+    final rates = target == null
+        ? [
+            attempts == 0 ? 0.0 : 1.0,
+            ratio(stats.upright, attempts),
+            ratio(stats.caps, attempts),
+          ]
+        : [
+            ratio(stats.attempts, target.attempts),
+            ratio(stats.upright, target.upright),
+            ratio(stats.caps, target.caps),
+          ];
+    final percentage = target == null
+        ? (stats.rate * 100).round()
+        : (rates.reduce((a, b) => a + b) *
+                  100 /
+                  [
+                    target.attempts,
+                    target.upright,
+                    target.caps,
+                  ].where((value) => value > 0).length)
+              .round();
     return Semantics(
-      label: context.t('成功率 $percentage%', '$percentage percent success rate'),
+      label: target == null
+          ? context.t('成功率 $percentage%', '$percentage percent success rate')
+          : context.t(
+              '目標の進捗 $percentage%',
+              '$percentage percent goal progress',
+            ),
       excludeSemantics: true,
       child: SizedBox.square(
         dimension: 172,
@@ -292,32 +322,35 @@ class ActivityRings extends StatelessWidget {
                 ),
               ),
             ),
-            Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    '$percentage%',
-                    style: const TextStyle(
-                      fontSize: 32,
-                      height: 1,
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: -1.6,
+            if (showCenter)
+              Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '$percentage%',
+                      style: const TextStyle(
+                        fontSize: 32,
+                        height: 1,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: -1.6,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    context.t('成功率', 'SUCCESS'),
-                    style: TextStyle(
-                      fontSize: 10,
-                      letterSpacing: 0.4,
-                      color: context.muted,
-                      fontWeight: FontWeight.w700,
+                    const SizedBox(height: 4),
+                    Text(
+                      target == null
+                          ? context.t('成功率', 'SUCCESS')
+                          : context.t('目標', 'GOAL'),
+                      style: TextStyle(
+                        fontSize: 10,
+                        letterSpacing: 0.4,
+                        color: context.muted,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
           ],
         ),
       ),
@@ -390,6 +423,13 @@ class Medal extends StatelessWidget {
                     AchievementMetric.streak => Icons.bolt_rounded,
                     AchievementMetric.caps => Icons.north_rounded,
                     AchievementMetric.capStreak => Icons.auto_awesome_rounded,
+                    _ => switch (progress.badge.category) {
+                      BadgeCategory.bottle => Icons.water_drop_rounded,
+                      BadgeCategory.video => Icons.videocam_rounded,
+                      BadgeCategory.versus => Icons.emoji_events_rounded,
+                      BadgeCategory.secret => Icons.auto_awesome_rounded,
+                      _ => Icons.star_rounded,
+                    },
                   }
                 : Icons.lock_outline_rounded,
             color: progress.unlocked ? const Color(0xff211904) : context.muted,

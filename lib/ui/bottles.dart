@@ -1,9 +1,13 @@
+import 'dart:convert';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../domain/models.dart';
+import '../services/bottle_photo.dart';
 import '../services/capture_platform.dart';
 import '../services/capture_ports.dart';
 import '../services/controller.dart';
+import 'bottle_thumbnail.dart';
 import 'capture_labels.dart';
 import 'design.dart';
 
@@ -48,11 +52,7 @@ class BottlesPage extends StatelessWidget {
             for (final bottle in bottles)
               Surface(
                 child: ListTile(
-                  leading: Icon(
-                    bottle.favorite
-                        ? Icons.star_rounded
-                        : Icons.water_drop_outlined,
-                  ),
+                  leading: BottleThumbnail(bottle),
                   title: Text(bottle.name),
                   subtitle: Text(
                     [
@@ -110,6 +110,7 @@ class _BottleFormState extends State<_BottleForm> {
   );
   late bool _favorite = widget.bottle?.favorite ?? false;
   late bool _tune = widget.bottle?.autoTune ?? false;
+  late String? _photo = widget.bottle?.photo;
   final _form = GlobalKey<FormState>();
   bool _saving = false;
 
@@ -133,6 +134,8 @@ class _BottleFormState extends State<_BottleForm> {
         maker: _maker.text,
         barcode: _code.text.trim().isEmpty ? null : _code.text.trim(),
         capacityMl: int.tryParse(_capacity.text.trim()),
+        photo: _photo,
+        removePhoto: _photo == null,
         favorite: _favorite,
         autoTune: _tune,
       ),
@@ -223,6 +226,59 @@ class _BottleFormState extends State<_BottleForm> {
                   icon: const Icon(Icons.qr_code_scanner),
                   label: Text(context.t('カメラで読み取る', 'Scan with camera')),
                 ),
+                if (_photo case final photo?)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Image.memory(
+                      base64Decode(photo),
+                      height: 94,
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, _, _) =>
+                          const Icon(Icons.broken_image_outlined),
+                    ),
+                  ),
+                if (supportsBottlePhotos)
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      TextButton.icon(
+                        onPressed: _saving
+                            ? null
+                            : () async {
+                                try {
+                                  final photo = await pickBottlePhoto();
+                                  if (photo != null && mounted) {
+                                    setState(() => _photo = photo);
+                                  }
+                                } catch (_) {
+                                  if (context.mounted) {
+                                    message(
+                                      context,
+                                      context.t(
+                                        '4 MiB以下のJPEG、PNG、WebPを選んでください',
+                                        'Choose a JPEG, PNG or WebP up to 4 MiB',
+                                      ),
+                                    );
+                                  }
+                                }
+                              },
+                        icon: const Icon(Icons.add_photo_alternate_outlined),
+                        label: Text(
+                          context.t(
+                            '端末から商品画像を選ぶ',
+                            'Choose a local product photo',
+                          ),
+                        ),
+                      ),
+                      if (_photo != null)
+                        TextButton(
+                          onPressed: _saving
+                              ? null
+                              : () => setState(() => _photo = null),
+                          child: Text(context.t('画像を外す', 'Remove photo')),
+                        ),
+                    ],
+                  ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   value: _favorite,

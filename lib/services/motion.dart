@@ -61,6 +61,10 @@ class MotionFlipDetector {
   bool _airborne = false, _continuousGyro = true;
   int _sequence = 0;
 
+  bool get inProgress => _start != null;
+  SourceReading? interrupt(int ms) =>
+      inProgress ? _finish(ms, Outcome.review, 0, 0) : null;
+
   SourceReading? add(MotionSample sample, int ms) {
     if (!sample.valid || _previous != null && ms <= _previous!) return null;
     final dt = _previous == null ? 0 : ms - _previous!;

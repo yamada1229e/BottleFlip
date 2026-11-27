@@ -8,7 +8,7 @@ import 'backup_input.dart';
 import 'snapshot.dart';
 
 const _store = 'snapshots';
-const _databaseVersion = 3;
+const _databaseVersion = 4;
 const _snapshotKey = 'data';
 const _storedMarker = 'bottleflip-had-snapshot';
 const _timeout = Duration(seconds: 15);

@@ -22,6 +22,21 @@ class _DevicePage extends StatefulWidget {
 
 class _DevicePageState extends State<_DevicePage> {
   bool _busy = false;
+  late final Timer _refresh;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (widget.controller.status.ready) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _refresh.cancel();
+    super.dispose();
+  }
 
   Future<void> _run(FutureOr<void> Function() action) async {
     if (_busy) return;
@@ -70,6 +85,15 @@ class _DevicePageState extends State<_DevicePage> {
                       color: status.connected ? uprightColor : attemptsColor,
                       icon: Icons.bluetooth,
                     ),
+                    if (status.ready)
+                      Text(
+                        controller.receivingMotion
+                            ? context.t('計測データを受信中', 'Receiving sensor data')
+                            : context.t(
+                                'データ受信を待っています',
+                                'Waiting for sensor data',
+                              ),
+                      ),
                     if (status.battery case final battery?)
                       Text(context.t('バッテリー $battery%', 'Battery $battery%')),
                     if (unavailable ?? status.issue case final issue?)
@@ -125,7 +149,7 @@ class _DevicePageState extends State<_DevicePage> {
                     ),
                     if (status.ready)
                       OutlinedButton(
-                        onPressed: _busy || controller.session != null
+                        onPressed: _busy || !controller.receivingMotion
                             ? null
                             : () => _run(controller.calibrate),
                         child: Text(

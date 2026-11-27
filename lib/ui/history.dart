@@ -13,10 +13,13 @@ class HistoryPage extends StatefulWidget {
     required this.controller,
     required this.unassignedOnly,
     this.relatedSession,
+    this.day,
+    this.initialPlayer,
   });
   final FlipController controller;
   final bool unassignedOnly;
-  final String? relatedSession;
+  final String? relatedSession, initialPlayer;
+  final DateTime? day;
 
   @override
   State<HistoryPage> createState() => _HistoryPageState();
@@ -31,7 +34,11 @@ class _HistoryPageState extends State<HistoryPage> {
   @override
   void initState() {
     super.initState();
-    if (widget.unassignedOnly) player = PlayerChoice.unassigned;
+    if (widget.unassignedOnly) {
+      player = PlayerChoice.unassigned;
+    } else if (widget.initialPlayer != null) {
+      player = widget.initialPlayer!;
+    }
   }
 
   @override
@@ -45,8 +52,9 @@ class _HistoryPageState extends State<HistoryPage> {
       filterPlayer(
         controller.data.records.where(
           (r) =>
-              widget.relatedSession == null ||
-              r.sessionId == widget.relatedSession,
+              (widget.relatedSession == null ||
+                  r.sessionId == widget.relatedSession) &&
+              (widget.day == null || dayOf(r.at) == dayOf(widget.day!)),
         ),
         selection,
       ),
@@ -211,7 +219,9 @@ class _HistoryRow extends StatelessWidget {
       subtitle: Text(
         [
           context.dateTime(record.at),
-          player?.name ?? context.t('未割り当て', 'Unassigned'),
+          controller.participant(record)?.name ??
+              player?.name ??
+              context.t('未割り当て', 'Unassigned'),
           if (trace != null)
             '${trace.peakG.toStringAsFixed(1)} g · ${trace.airtimeMs} ms · ${trace.rotations.toStringAsFixed(2)}×',
         ].join('  /  '),
@@ -359,13 +369,21 @@ class _RecordDialogState extends State<_RecordDialog> {
                         },
                 ),
                 const SizedBox(height: 12),
-                PlayerFilter(
-                  players: controller.players,
-                  value: player,
-                  allowAll: false,
-                  allowUnassigned: true,
-                  onChanged: (value) => player = value,
-                ),
+                if (controller.participant(record) case final member?)
+                  Text(
+                    context.t(
+                      '対戦参加者 ${member.name}',
+                      'Match participant ${member.name}',
+                    ),
+                  )
+                else
+                  PlayerFilter(
+                    players: controller.players,
+                    value: player,
+                    allowAll: false,
+                    allowUnassigned: true,
+                    onChanged: (value) => player = value,
+                  ),
                 if (record.corrections.isNotEmpty) ...[
                   const SizedBox(height: 18),
                   SectionHeading(context.t('修正履歴', 'Correction history')),
@@ -376,23 +394,26 @@ class _RecordDialogState extends State<_RecordDialog> {
                     ),
                 ],
                 const SizedBox(height: 14),
-                OutlinedButton.icon(
-                  onPressed: busy
-                      ? null
-                      : () async {
-                          final saved = await chooseSessionPlayer(
-                            context,
-                            controller,
-                            record.sessionId,
-                            record.playerId,
-                          );
-                          if (saved && context.mounted) Navigator.pop(context);
-                        },
-                  icon: const Icon(Icons.group_outlined),
-                  label: Text(
-                    context.t('セッションを一括で割り当て', 'Assign entire session'),
+                if (record.competitorId == null)
+                  OutlinedButton.icon(
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            final saved = await chooseSessionPlayer(
+                              context,
+                              controller,
+                              record.sessionId,
+                              record.playerId,
+                            );
+                            if (saved && context.mounted) {
+                              Navigator.pop(context);
+                            }
+                          },
+                    icon: const Icon(Icons.group_outlined),
+                    label: Text(
+                      context.t('セッションを一括で割り当て', 'Assign entire session'),
+                    ),
                   ),
-                ),
               ],
             ),
           ),

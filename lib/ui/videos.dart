@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../domain/analytics.dart';
 import '../domain/models.dart';
 import '../domain/video_scenes.dart';
 import '../services/capture_ports.dart';
@@ -11,8 +12,16 @@ import 'history.dart';
 import 'video_view.dart';
 
 class VideosPage extends StatefulWidget {
-  const VideosPage(this.controller, {super.key});
+  const VideosPage(
+    this.controller, {
+    this.relatedSession,
+    this.day,
+    this.player,
+    super.key,
+  });
   final FlipController controller;
+  final String? relatedSession, player;
+  final DateTime? day;
 
   @override
   State<VideosPage> createState() => _VideosPageState();
@@ -57,13 +66,18 @@ class _VideosPageState extends State<VideosPage> {
       if (!mounted) return;
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
-          builder: (_) => _Player(entry, media, _related(entry).toList()),
+          builder: (_) => _Player(
+            entry,
+            media,
+            _related(entry).toList(),
+            widget.controller,
+          ),
         ),
       );
     } finally {
       media.release();
     }
-  });
+  }, refresh: true);
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -119,6 +133,12 @@ class _VideosPageState extends State<VideosPage> {
             final videos = snapshot.data!
                 .where(
                   (item) =>
+                      (widget.relatedSession == null ||
+                          item.sessionId == widget.relatedSession) &&
+                      (widget.day == null ||
+                          dayOf(item.created) == dayOf(widget.day!)) &&
+                      (widget.player == null ||
+                          item.playerId == widget.player) &&
                       (!_onlyFavorites || item.favorite) &&
                       (_outcome == null ||
                           _related(item)
@@ -245,7 +265,7 @@ class _VideosPageState extends State<VideosPage> {
                         );
                         if (accepted && mounted) {
                           await _run(
-                            () => library.delete(entry.id),
+                            () => widget.controller.deleteVideo(entry.id),
                             refresh: true,
                           );
                         }
@@ -262,10 +282,11 @@ class _VideosPageState extends State<VideosPage> {
 }
 
 class _Player extends StatefulWidget {
-  const _Player(this.entry, this.media, this.records);
+  const _Player(this.entry, this.media, this.records, this.controller);
   final VideoEntry entry;
   final MediaLink media;
   final List<FlipRecord> records;
+  final FlipController controller;
 
   @override
   State<_Player> createState() => _PlayerState();
@@ -275,6 +296,23 @@ class _PlayerState extends State<_Player> {
   double _speed = 1;
   bool _overlay = false;
   VideoScene? _scene;
+  bool _exporting = false;
+
+  Future<void> _saveScene(VideoScene scene) async {
+    setState(() => _exporting = true);
+    final saved = await perform(context, () async {
+      await widget.controller.saveVideoClip(
+        widget.entry,
+        scene.startMs,
+        scene.endMs,
+      );
+    });
+    if (!mounted) return;
+    setState(() => _exporting = false);
+    if (saved) {
+      message(context, context.t('別の動画として保存しました', 'Saved as a separate video'));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -348,6 +386,22 @@ class _PlayerState extends State<_Player> {
                   ),
               ],
             ),
+          if (_scene case final scene?)
+            FilledButton.icon(
+              onPressed: _exporting || !widget.controller.videos.canCut
+                  ? null
+                  : () => _saveScene(scene),
+              icon: const Icon(Icons.content_cut),
+              label: Text(
+                _exporting
+                    ? context.t('動画を生成中', 'Exporting clip')
+                    : context.t(
+                        'この場面を別動画に保存',
+                        'Save this scene as a separate video',
+                      ),
+              ),
+            ),
+          if (_exporting) const LinearProgressIndicator(),
           DropdownButtonFormField<double>(
             initialValue: _speed,
             decoration: InputDecoration(

@@ -3,6 +3,8 @@ import 'dart:math' as math;
 import '../domain/models.dart';
 import 'capture_ports.dart';
 
+part 'vision_flight.dart';
+
 class TrackedBottle {
   const TrackedBottle({
     required this.x,
@@ -10,11 +12,13 @@ class TrackedBottle {
     required this.width,
     required this.height,
     required this.confidence,
+    this.neckDirectionX,
     this.neckDirectionY,
+    this.axisY,
     this.inFlight,
   });
   final double x, y, width, height, confidence;
-  final double? neckDirectionY;
+  final double? neckDirectionX, neckDirectionY, axisY;
   final bool? inFlight;
 
   bool get valid =>
@@ -29,8 +33,11 @@ class TrackedBottle {
       height > 0 &&
       x + width <= 1 &&
       y + height <= 1 &&
-      (neckDirectionY == null ||
-          neckDirectionY!.isFinite && neckDirectionY!.abs() <= 1);
+      [
+        neckDirectionX,
+        neckDirectionY,
+        axisY,
+      ].every((v) => v == null || v.isFinite && v.abs() <= 1);
 }
 
 /// Implementations process pixels on the device. A bounding box detector
@@ -40,19 +47,38 @@ abstract interface class BottleInference {
   Future<void> dispose();
 }
 
+abstract interface class PreparableInference {
+  Future<void> prepare();
+}
+
 class VisionTracker {
-  VisionTracker(this.rules);
+  VisionTracker(this.rules) : _visual = _VisualFlight(rules);
   final MeasurementRules rules;
+  final _VisualFlight _visual;
   TrackedBottle? target;
   int? _start, _settled, _last;
   double? _lastOrientation;
   double _angleChange = 0;
   int _sequence = 0;
 
+  bool get inProgress => _start != null || _visual.active;
+
   void select(TrackedBottle next) {
     if (!next.valid) throw ArgumentError('Invalid target');
+    if (inProgress) return;
     target = next;
     _clear();
+    _visual.select(next);
+  }
+
+  SourceReading? interrupt(int ms) {
+    final reading = _start == null
+        ? _visual.abort(ms)
+        : _result(ms, Outcome.review, 0);
+    target = null;
+    _visual.reset();
+    _clear();
+    return reading;
   }
 
   SourceReading? update(Iterable<TrackedBottle> candidates, int ms) {
@@ -63,15 +89,22 @@ class VisionTracker {
         (a, b) => _distance(a, previous).compareTo(_distance(b, previous)),
       );
     final next = matches.firstOrNull;
-    if (next == null || previous != null && _distance(next, previous) > .35) {
+    final alternative = matches.skip(1).firstOrNull;
+    if (next == null ||
+        previous != null &&
+            (_distance(next, previous) > .30 ||
+                alternative != null &&
+                    _distance(alternative, previous) -
+                            _distance(next, previous) <
+                        .026)) {
       if (_last == null || ms - _last! < 450) return null;
-      final reading = _start == null ? null : _result(ms, Outcome.review, 0);
-      target = null;
-      _clear();
-      return reading;
+      return interrupt(ms);
     }
     _last = ms;
     target = next;
+    if (next.inFlight == null && _start == null) {
+      return _visual.observe(next, ms);
+    }
     final angle = next.neckDirectionY;
     if (next.inFlight == true) {
       _start ??= ms;

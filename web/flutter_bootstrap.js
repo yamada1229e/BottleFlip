@@ -39,10 +39,37 @@ async function installOfflineCache() {
     const version = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
     const worker = new URL("bottleflip-worker.js", document.baseURI);
     worker.searchParams.set("version", version);
-    await navigator.serviceWorker.register(worker, { updateViaCache: "none" });
+    const registration = await navigator.serviceWorker.register(worker, { updateViaCache: "none" });
+    if (registration.waiting && navigator.serviceWorker.controller) {
+      window.bottleFlipUpdateReady?.();
+    }
+    const installing = registration.installing;
+    if (installing && navigator.serviceWorker.controller) {
+      const ready = () => {
+        if (installing.state === 'installed') window.bottleFlipUpdateReady?.();
+      };
+      installing.addEventListener('statechange', ready);
+      ready();
+    }
   } catch (error) {
     console.warn("BottleFlip offline cache could not be installed.", error);
   }
 }
 
-installOfflineCache();
+let lastCheck = 0;
+let checking;
+window.bottleFlipCheckUpdate = function(force = false) {
+  if (checking) return checking;
+  if (!force && Date.now() - lastCheck < 120000) return Promise.resolve();
+  lastCheck = Date.now();
+  checking = installOfflineCache().finally(() => { checking = undefined; });
+  return checking;
+};
+window.bottleFlipCheckUpdate();
+window.addEventListener('online', () => window.bottleFlipCheckUpdate());
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') window.bottleFlipCheckUpdate();
+});
+setInterval(() => {
+  if (document.visibilityState === 'visible') window.bottleFlipCheckUpdate();
+}, 300000);

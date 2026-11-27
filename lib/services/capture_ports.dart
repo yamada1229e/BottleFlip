@@ -11,6 +11,10 @@ enum CaptureIssue {
   constraints,
   disconnected,
   profileMissing,
+  modelFailed,
+  noFrames,
+  noSamples,
+  calibrationRequired,
   invalidData,
   storage,
   limit,
@@ -29,11 +33,25 @@ class CameraChoice {
 class CameraQuality {
   const CameraQuality(this.height, this.fps);
   final int height, fps;
+  int? get width => switch (height) {
+    1080 => 1920,
+    2160 => 3840,
+    _ => null,
+  };
+
   @override
   bool operator ==(Object other) =>
       other is CameraQuality && height == other.height && fps == other.fps;
   @override
   int get hashCode => Object.hash(height, fps);
+}
+
+typedef OverlayBox = ({double x, double y, double width, double height});
+
+class RecordingOverlay {
+  const RecordingOverlay({this.stats, this.boxes = const []});
+  final String? stats;
+  final List<OverlayBox> boxes;
 }
 
 typedef MediaSettings = ({int? width, int? height, double? fps});
@@ -65,6 +83,8 @@ class VideoEntry {
     this.sessionId,
     this.thumbnail,
     this.favorite = false,
+    this.hasAudio,
+    this.sourceVideoId,
   });
   final String id, mime;
   final DateTime created;
@@ -73,6 +93,8 @@ class VideoEntry {
   final double? fps;
   final String? playerId, bottleId, sessionId, thumbnail;
   final bool favorite;
+  final bool? hasAudio;
+  final String? sourceVideoId;
   String get extension => mime.startsWith('video/mp4')
       ? 'mp4'
       : mime.startsWith('video/quicktime')
@@ -93,6 +115,8 @@ class VideoEntry {
     'session': sessionId,
     'thumbnail': thumbnail,
     'favorite': favorite,
+    'audio': hasAudio,
+    'source': sourceVideoId,
   };
 
   factory VideoEntry.fromJson(Json value) => VideoEntry(
@@ -109,6 +133,8 @@ class VideoEntry {
     sessionId: value['session'] as String?,
     thumbnail: value['thumbnail'] as String?,
     favorite: value['favorite'] as bool,
+    hasAudio: value['audio'] as bool?,
+    sourceVideoId: value['source'] as String?,
   );
 }
 
@@ -123,6 +149,8 @@ abstract interface class VideoLibrary {
   Future<List<VideoEntry>> list();
   Future<MediaLink> play(String id);
   Future<void> download(String id);
+  bool get canCut;
+  Future<VideoEntry> cut(String id, String newId, int startMs, int endMs);
   Future<void> favorite(String id, bool value);
   Future<void> delete(String id);
 }
@@ -130,7 +158,13 @@ abstract interface class VideoLibrary {
 abstract interface class CameraPort {
   CaptureIssue? get unavailable;
   bool get isOpen;
+  bool get hasFrame;
+  String? get deviceLabel;
+  CameraQuality? get requestedQuality;
   bool get recording;
+  bool get recordingActive;
+  bool get hasPendingVideo;
+  bool get supportsOverlay;
   bool get supportsBarcode;
   bool get supportsVideo;
   String? get previewView;
@@ -141,12 +175,19 @@ abstract interface class CameraPort {
   (double, double)? get zoomRange;
   Stream<CaptureIssue> get faults;
   Future<List<CameraChoice>> devices();
+  Future<bool> cameraPermissionGranted();
   Future<void> open(CameraOptions options);
   Future<void> close();
+  Future<void> setQuality(CameraQuality? quality);
   Future<void> zoom(double value);
   Future<String?> scanBarcode();
   CameraFrame? frame(int ms);
-  Future<void> beginRecording({required bool microphone, required String mime});
+  Future<void> beginRecording({
+    required bool microphone,
+    required String mime,
+    RecordingOverlay Function()? overlay,
+  });
+  Future<void> downloadPendingVideo();
   Future<VideoEntry> endRecording({
     required String id,
     String? playerId,

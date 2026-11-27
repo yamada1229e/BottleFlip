@@ -1,13 +1,26 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../domain/analytics.dart';
+import '../domain/competition.dart';
+import '../domain/goals.dart';
+import '../domain/insights.dart';
 import '../domain/models.dart';
 import '../services/controller.dart';
+import 'bottle_thumbnail.dart';
+import 'bottles.dart';
+import 'competition_pages.dart';
 import 'design.dart';
+import 'goals_page.dart';
+import 'home_layout.dart';
+import 'insights_panel.dart';
+import 'planner.dart';
+import 'statistics.dart';
+import 'session_setup.dart';
+import 'videos.dart';
 import 'capture.dart';
 import 'graphics.dart';
 
-class HomePage extends StatelessWidget {
+class HomePage extends StatefulWidget {
   const HomePage({
     super.key,
     required this.controller,
@@ -17,55 +30,284 @@ class HomePage extends StatelessWidget {
   });
   final FlipController controller;
   final VoidCallback onUnassigned, onAchievements, onDevice;
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  String? _player;
+  FlipController get controller => widget.controller;
+
+  Future<void> _push(Widget page) =>
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
 
   @override
   Widget build(BuildContext context) {
-    final records = controller.data.records;
-    final today = FlipStats.from(
-      forPeriod(records, Period.day, controller.now),
+    final data = controller.data;
+    final player = controller.player(_player)?.id;
+    final records = data.records.where(
+      (record) => player == null || record.playerId == player,
     );
+    final today = goalStatus(data, player, GoalPeriod.daily, controller.now);
     final current = FlipStats.from(records);
-    final latest =
-        achievements(records).where((badge) => badge.unlocked).toList()
-          ..sort((a, b) => b.unlockedAt!.compareTo(a.unlockedAt!));
-    final support = _OverviewCard(
-      controller: controller,
-      unassigned: records.where((r) => r.playerId == null).length,
-      badge: latest.firstOrNull,
-      onUnassigned: onUnassigned,
-      onAchievements: onAchievements,
-      onDevice: onDevice,
+    final badges = profileAchievements(data, player: player);
+    final latest = badges.where((badge) => badge.unlocked).toList()
+      ..sort((a, b) => b.unlockedAt!.compareTo(a.unlockedAt!));
+    final target = nextBadge(badges);
+    final layout = data.journal.layoutFor(player);
+    final cards = layout.order
+        .where((item) => !layout.hidden.contains(item))
+        .toList();
+    final active = controller.currentMode;
+    final now = controller.now;
+
+    Widget tile(
+      HomeCard item,
+      String caption,
+      IconData icon,
+      VoidCallback? tap, {
+      Widget? detail,
+    }) => Surface(
+      child: ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: _TileIcon(icon: icon, color: context.signal),
+        title: Text(
+          homeCardLabel(context, item),
+          style: const TextStyle(fontWeight: FontWeight.w800),
+        ),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [Text(caption), ?detail],
+        ),
+        trailing: tap == null ? null : const Icon(Icons.chevron_right),
+        onTap: tap,
+      ),
     );
+
+    Widget card(HomeCard item) {
+      void stats() => _push(
+        Scaffold(
+          appBar: AppBar(title: Text(context.t('詳細統計', 'Detailed statistics'))),
+          body: StatisticsPage(controller),
+        ),
+      );
+      switch (item) {
+        case HomeCard.rings:
+          return _ActivityCard(
+            today.stats,
+            current,
+            today.rule?.targets,
+            () => openGoals(context, controller, player: player),
+          );
+        case HomeCard.attempts:
+          return tile(item, '${today.stats.attempts}', Icons.repeat, stats);
+        case HomeCard.upright:
+          return tile(
+            item,
+            '${today.stats.upright} · ${(today.stats.uprightRate * 100).round()}%',
+            Icons.check_circle_outline,
+            stats,
+          );
+        case HomeCard.caps:
+          return tile(
+            item,
+            '${today.stats.caps} · ${(today.stats.capRate * 100).round()}%',
+            Icons.north,
+            stats,
+          );
+        case HomeCard.matches:
+          final match = data.sessions.reversed
+              .where(
+                (item) =>
+                    item.plan.competitive &&
+                    (player == null ||
+                        item.competitors.any(
+                          (person) => person.playerId == player,
+                        )),
+              )
+              .firstOrNull;
+          final winner = match == null ? null : winnerOf(match, data.records);
+          return tile(
+            item,
+            match == null
+                ? context.t('対戦履歴はありません', 'No matches yet')
+                : winner == null
+                ? context.dateTime(match.started)
+                : context.t('${winner.name} の勝利', '${winner.name} wins'),
+            Icons.emoji_events_outlined,
+            () => openTraining(context, controller, versus: true),
+          );
+        case HomeCard.videos:
+          final last = data.journal.videos.reversed
+              .where((item) => player == null || item.playerId == player)
+              .firstOrNull;
+          return tile(
+            item,
+            last == null
+                ? context.t('ライブラリを開いて確認', 'Open library')
+                : context.dateTime(last.at),
+            Icons.video_library_outlined,
+            controller.videos.supported
+                ? () => _push(VideosPage(controller, player: player))
+                : null,
+          );
+        case HomeCard.bottles:
+          final favorites = controller.bottles
+              .where((item) => item.favorite)
+              .take(3)
+              .toList();
+          return tile(
+            item,
+            favorites.isEmpty
+                ? context.t('お気に入りがありません', 'No favorites')
+                : favorites.map((item) => item.name).join(' · '),
+            Icons.water_drop_outlined,
+            () => _push(BottlesPage(controller)),
+            detail: favorites.isEmpty
+                ? null
+                : Padding(
+                    padding: const EdgeInsets.only(top: 5),
+                    child: Wrap(
+                      spacing: 6,
+                      children: [
+                        for (final bottle in favorites) BottleThumbnail(bottle),
+                      ],
+                    ),
+                  ),
+          );
+        case HomeCard.nextBadge:
+          return tile(
+            item,
+            target == null
+                ? context.t('表示中の実績を達成済み', 'Visible badges completed')
+                : '${target.badge.name} · ${target.value}/${target.badge.goal}',
+            Icons.stars_outlined,
+            widget.onAchievements,
+          );
+        case HomeCard.ranking:
+          final first = rankings(
+            data,
+            Period.week,
+            RankingMetric.attempts,
+            now,
+          ).firstOrNull;
+          return tile(
+            item,
+            first == null
+                ? context.t('集計対象の記録がありません', 'No ranked attempts')
+                : '${first.player.name} · ${first.value}',
+            Icons.leaderboard_outlined,
+            () => openRankings(context, controller),
+          );
+        case HomeCard.schedule:
+          final upcoming = [
+            for (final item in data.journal.schedules)
+              if (player == null ||
+                  item.playerId == null ||
+                  item.playerId == player)
+                if (upcomingPractice(item, now) case final date?) (item, date),
+          ]..sort((a, b) => a.$2.compareTo(b.$2));
+          final next = upcoming.firstOrNull;
+          return tile(
+            item,
+            next == null
+                ? context.t('予定はありません', 'No scheduled practices')
+                : '${next.$1.title} · ${context.dateTime(next.$2)}',
+            Icons.event_outlined,
+            () => openPlanner(context, controller, player: player),
+          );
+        case HomeCard.analysis:
+          return tile(
+            item,
+            insightText(
+              context,
+              practiceInsight(comparePeriods(records, Period.week, now)),
+            ),
+            Icons.query_stats,
+            stats,
+          );
+      }
+    }
+
     return PageBody(
       storageKey: 'home',
       children: [
         Surface(
           child: ListTile(
-            leading: const Icon(Icons.sensors),
+            contentPadding: EdgeInsets.zero,
+            leading: _TileIcon(icon: Icons.sensors, color: uprightColor),
             title: Text(context.t('計測と録画', 'Measurement & recording')),
+            subtitle: Text(
+              active != null
+                  ? context.mode(active)
+                  : controller.session != null
+                  ? context.t('一時停止', 'Paused')
+                  : context.capturePreference(
+                      controller.preferences.capturePreference,
+                    ),
+            ),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => openCapture(context, controller),
           ),
         ),
-        const SizedBox(height: 16),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            ActionChip(
+              avatar: const Icon(Icons.groups_outlined),
+              label: Text(context.t('対戦', 'Matches')),
+              onPressed: () => openTraining(context, controller, versus: true),
+            ),
+            ActionChip(
+              avatar: const Icon(Icons.event_outlined),
+              label: Text(context.t('カレンダー', 'Calendar')),
+              onPressed: () => openPlanner(context, controller, player: player),
+            ),
+            ActionChip(
+              avatar: const Icon(Icons.leaderboard_outlined),
+              label: Text(context.t('ランキング', 'Rankings')),
+              onPressed: () => openRankings(context, controller),
+            ),
+            ActionChip(
+              avatar: const Icon(Icons.tune),
+              label: Text(context.t('ホームの表示', 'Customize home')),
+              onPressed: () => editHomeLayout(context, controller, player),
+            ),
+          ],
+        ),
+        PlayerFilter(
+          players: controller.players,
+          value: player ?? PlayerChoice.all,
+          onChanged: (value) =>
+              setState(() => _player = value is String ? value : null),
+        ),
         LayoutBuilder(
           builder: (context, constraints) {
-            final activity = _ActivityCard(today, current);
-            if (constraints.maxWidth < 750) {
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [activity, const SizedBox(height: 16), support],
-              );
-            }
-            return Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            final columns = constraints.maxWidth >= 720 ? 2 : 1;
+            final width = (constraints.maxWidth - 12 * (columns - 1)) / columns;
+            return Wrap(
+              spacing: 12,
+              runSpacing: 12,
               children: [
-                Expanded(flex: 6, child: activity),
-                const SizedBox(width: 16),
-                Expanded(flex: 4, child: support),
+                for (final item in cards)
+                  SizedBox(width: width, child: card(item)),
               ],
             );
           },
+        ),
+        _OverviewCard(
+          controller: controller,
+          unassigned: records
+              .where(
+                (record) =>
+                    record.playerId == null && record.competitorId == null,
+              )
+              .length,
+          badge: latest.firstOrNull,
+          onUnassigned: widget.onUnassigned,
+          onAchievements: widget.onAchievements,
+          onDevice: widget.onDevice,
         ),
       ],
     );
@@ -193,8 +435,10 @@ class _TileIcon extends StatelessWidget {
 }
 
 class _ActivityCard extends StatelessWidget {
-  const _ActivityCard(this.today, this.current);
+  const _ActivityCard(this.today, this.current, this.targets, this.onGoals);
   final FlipStats today, current;
+  final GoalTargets? targets;
+  final VoidCallback onGoals;
 
   @override
   Widget build(BuildContext context) => Surface(
@@ -232,7 +476,12 @@ class _ActivityCard extends StatelessWidget {
               ],
             );
             if (constraints.maxWidth < 232) {
-              return Column(children: [ActivityRings(today), metrics]);
+              return Column(
+                children: [
+                  ActivityRings(today, targets: targets),
+                  metrics,
+                ],
+              );
             }
             return Row(
               children: [
@@ -241,7 +490,7 @@ class _ActivityCard extends StatelessWidget {
                   height: 153,
                   child: FittedBox(
                     fit: BoxFit.contain,
-                    child: ActivityRings(today),
+                    child: ActivityRings(today, targets: targets),
                   ),
                 ),
                 const SizedBox(width: 12),
@@ -249,6 +498,11 @@ class _ActivityCard extends StatelessWidget {
               ],
             );
           },
+        ),
+        TextButton.icon(
+          onPressed: onGoals,
+          icon: const Icon(Icons.track_changes),
+          label: Text(context.t('目標', 'Goals')),
         ),
       ],
     ),

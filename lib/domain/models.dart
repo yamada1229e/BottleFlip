@@ -5,7 +5,9 @@ import 'dart:typed_data';
 import 'backup_limits.dart';
 
 part 'backup_stream.dart';
+part 'journal.dart';
 part 'measurement.dart';
+part 'training.dart';
 
 enum Outcome {
   upright,
@@ -29,7 +31,17 @@ enum CaptureMode {
   bool get isLive => this == camera || this == ble || this == hybrid;
 }
 
-enum Notice { achievement, lowBattery, disconnected, synced }
+enum Notice {
+  achievement,
+  lowBattery,
+  disconnected,
+  synced,
+  goal,
+  schedule,
+  match,
+}
+
+enum AppSound { achievement, victory }
 
 typedef Json = Map<String, dynamic>;
 
@@ -215,6 +227,8 @@ class FlipRecord {
     this.bottleId,
     this.bottleName,
     this.waterMl,
+    this.competitorId,
+    this.turnElapsedMs,
     Iterable<Correction> corrections = const [],
   }) : corrections = List.unmodifiable(corrections);
 
@@ -226,7 +240,8 @@ class FlipRecord {
   final SensorTrace? trace;
   final MeasurementEvidence? evidence;
   final String? bottleId, bottleName;
-  final int? waterMl;
+  final int? waterMl, turnElapsedMs;
+  final String? competitorId;
   final List<Correction> corrections;
 
   Outcome get outcome =>
@@ -251,6 +266,8 @@ class FlipRecord {
     bottleId: bottleId,
     bottleName: bottleName,
     waterMl: waterMl,
+    competitorId: competitorId,
+    turnElapsedMs: turnElapsedMs,
     corrections: history,
   );
 
@@ -272,6 +289,10 @@ class FlipRecord {
     bottleId: json['bottleId'] == null ? null : _id(json['bottleId']),
     bottleName: json['bottleName'] as String?,
     waterMl: json['waterMl'] as int?,
+    competitorId: _optionalId(json['competitor']),
+    turnElapsedMs: json['turnMs'] == null
+        ? null
+        : _intRange(json['turnMs'], 0, 24 * 60 * 60 * 1000),
     trace:
         decodedTrace ??
         (json['trace'] == null
@@ -296,6 +317,8 @@ class FlipRecord {
     if (bottleId != null) 'bottleId': bottleId,
     if (bottleName != null) 'bottleName': bottleName,
     if (waterMl != null) 'waterMl': waterMl,
+    if (competitorId != null) 'competitor': competitorId,
+    if (turnElapsedMs != null) 'turnMs': turnElapsedMs,
     if (includeSeries || trace == null) 'trace': trace?.toJson(),
     if (includeSeries)
       'corrections': corrections.map((value) => value.toJson()).toList(),
@@ -309,6 +332,9 @@ class Preferences {
     this.autoReconnect = true,
     this.autoSync = true,
     this.demoEnabled = false,
+    this.capturePreference = CapturePreference.automatic,
+    this.sounds = const {},
+    this.statisticsPeriod,
     this.notices = const {
       Notice.achievement,
       Notice.lowBattery,
@@ -320,6 +346,9 @@ class Preferences {
   final String language;
   final bool dark, autoReconnect, autoSync, demoEnabled;
   final Set<Notice> notices;
+  final CapturePreference capturePreference;
+  final Set<AppSound> sounds;
+  final String? statisticsPeriod;
 
   Preferences copyWith({
     String? language,
@@ -328,12 +357,18 @@ class Preferences {
     bool? autoSync,
     bool? demoEnabled,
     Set<Notice>? notices,
+    CapturePreference? capturePreference,
+    Set<AppSound>? sounds,
+    String? statisticsPeriod,
   }) => Preferences(
     language: language ?? this.language,
     dark: dark ?? this.dark,
     autoReconnect: autoReconnect ?? this.autoReconnect,
     autoSync: autoSync ?? this.autoSync,
     demoEnabled: demoEnabled ?? this.demoEnabled,
+    capturePreference: capturePreference ?? this.capturePreference,
+    sounds: sounds == null ? this.sounds : Set.unmodifiable(sounds),
+    statisticsPeriod: statisticsPeriod ?? this.statisticsPeriod,
     notices: notices == null ? this.notices : Set.unmodifiable(notices),
   );
 
@@ -342,12 +377,29 @@ class Preferences {
     if (language != 'ja' && language != 'en') {
       throw const FormatException('Invalid language');
     }
+    final period = json['statisticsPeriod'] as String?;
+    if (period != null &&
+        !const {'day', 'week', 'month', 'year', 'all'}.contains(period)) {
+      throw const FormatException('Invalid statistics period');
+    }
+    final sounds = (json['sounds'] as List? ?? const [])
+        .whereType<String>()
+        .where((name) => AppSound.values.any((item) => item.name == name))
+        .map(AppSound.values.byName)
+        .toSet();
     return Preferences(
       language: language,
+      statisticsPeriod: period,
+      sounds: Set.unmodifiable(sounds),
       dark: json['dark'] as bool,
       autoReconnect: json['autoReconnect'] as bool,
       autoSync: json['autoSync'] as bool,
       demoEnabled: json['demoEnabled'] as bool,
+      capturePreference: json['capturePreference'] == null
+          ? CapturePreference.automatic
+          : CapturePreference.values.byName(
+              json['capturePreference'] as String,
+            ),
       notices: Set.unmodifiable(
         (json['notices'] as List).map(
           (value) => Notice.values.byName(value as String),
@@ -362,7 +414,10 @@ class Preferences {
     'autoReconnect': autoReconnect,
     'autoSync': autoSync,
     'demoEnabled': demoEnabled,
-    'sounds': const <String>[], // Retain the v1 backup field for older readers.
+    if (capturePreference != CapturePreference.automatic)
+      'capturePreference': capturePreference.name,
+    'sounds': sounds.map((sound) => sound.name).toList(),
+    if (statisticsPeriod != null) 'statisticsPeriod': statisticsPeriod,
     'notices': notices.map((value) => value.name).toList(),
   };
 }
@@ -373,20 +428,40 @@ class FlipData {
     Iterable<BottleProfile> bottles = const [],
     Iterable<FlipRecord> records = const [],
     Iterable<FlipRecord> pending = const [],
+    Iterable<SessionLog> sessions = const [],
+    this.journal = const ActivityJournal(),
     this.preferences = const Preferences(),
   }) : players = List.unmodifiable(players),
        bottles = List.unmodifiable(bottles),
        records = List.unmodifiable(records),
-       pending = List.unmodifiable(pending);
+       pending = List.unmodifiable(pending),
+       sessions = List.unmodifiable(sessions);
 
-  static const formatVersion = 2;
+  static const formatVersion = 3;
   static bool supportsVersion(Object? version) =>
-      version == 1 || version == formatVersion;
+      version == 1 || version == 2 || version == formatVersion;
 
-  int get archiveVersion =>
-      bottles.isNotEmpty || records.any(_isNew) || pending.any(_isNew)
-      ? formatVersion
-      : 1;
+  int get archiveVersion {
+    if (sessions.isNotEmpty ||
+        !journal.isEmpty ||
+        bottles.any((item) => item.photo != null) ||
+        preferences.sounds.isNotEmpty ||
+        preferences.statisticsPeriod != null ||
+        preferences.notices.any((item) => item.index > Notice.synced.index) ||
+        preferences.capturePreference != CapturePreference.automatic ||
+        records.any(_needsV3) ||
+        pending.any(_needsV3)) {
+      return formatVersion;
+    }
+    return bottles.isNotEmpty || records.any(_isNew) || pending.any(_isNew)
+        ? 2
+        : 1;
+  }
+
+  static bool _needsV3(FlipRecord record) =>
+      record.competitorId != null ||
+      record.turnElapsedMs != null ||
+      record.evidence?.reason == ReviewReason.interrupted;
   static bool _isNew(FlipRecord record) =>
       record.mode.isLive ||
       record.evidence != null ||
@@ -400,6 +475,8 @@ class FlipData {
   final List<BottleProfile> bottles;
   final List<FlipRecord> records;
   final List<FlipRecord> pending;
+  final List<SessionLog> sessions;
+  final ActivityJournal journal;
   final Preferences preferences;
 
   FlipData copyWith({
@@ -407,12 +484,16 @@ class FlipData {
     Iterable<BottleProfile>? bottles,
     Iterable<FlipRecord>? records,
     Iterable<FlipRecord>? pending,
+    Iterable<SessionLog>? sessions,
+    ActivityJournal? journal,
     Preferences? preferences,
   }) => FlipData(
     players: players ?? this.players,
     bottles: bottles ?? this.bottles,
     records: records ?? this.records,
     pending: pending ?? this.pending,
+    sessions: sessions ?? this.sessions,
+    journal: journal ?? this.journal,
     preferences: preferences ?? this.preferences,
   );
 
@@ -471,6 +552,12 @@ class FlipData {
       bottles: _readBottles(json['bottles'] as List? ?? const []),
       records: parseRecords(recordItems),
       pending: parseRecords(pendingItems),
+      sessions: _uniqueSessions(
+        (json['sessions'] as List? ?? const []).map(
+          (value) => SessionLog.fromJson(value as Json),
+        ),
+      ),
+      journal: ActivityJournal.fromJson(json),
       preferences: Preferences.fromJson(json['preferences'] as Json),
     );
   }
@@ -484,11 +571,26 @@ class FlipData {
       'players': players.map((value) => value.toJson()).toList(),
       'records': records.map((value) => value.toJson()).toList(),
       'pending': pending.map((value) => value.toJson()).toList(),
+      if (sessions.isNotEmpty)
+        'sessions': sessions.map((value) => value.toJson()).toList(),
+      for (final entry in journal.fields.entries)
+        entry.key: entry.value.toList(),
       'preferences': preferences.toJson(),
     };
     return (pretty ? const JsonEncoder.withIndent('  ') : const JsonEncoder())
         .convert(json);
   }
+}
+
+List<SessionLog> _uniqueSessions(Iterable<SessionLog> items) {
+  final ids = <String>{};
+  return [
+    for (final item in items)
+      if (ids.add(item.id))
+        item
+      else
+        throw const FormatException('Duplicate session'),
+  ];
 }
 
 List<BottleProfile> _readBottles(List<dynamic> values) {

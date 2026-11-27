@@ -3,7 +3,9 @@ import 'package:material_ui/material_ui.dart';
 import '../domain/analytics.dart';
 import '../domain/models.dart';
 import '../services/controller.dart';
+import 'competition_pages.dart';
 import 'design.dart';
+import 'insights_panel.dart';
 import 'graphics.dart';
 
 class StatisticsPage extends StatefulWidget {
@@ -16,7 +18,14 @@ class StatisticsPage extends StatefulWidget {
 
 class _StatisticsPageState extends State<StatisticsPage> {
   Object player = PlayerChoice.all;
-  Period period = Period.week;
+  late Period period =
+      Period.values
+          .where(
+            (value) =>
+                value.name == widget.controller.preferences.statisticsPeriod,
+          )
+          .firstOrNull ??
+      Period.week;
 
   @override
   Widget build(BuildContext context) {
@@ -25,12 +34,8 @@ class _StatisticsPageState extends State<StatisticsPage> {
         player is String && controller.player(player as String) == null
         ? PlayerChoice.all
         : player;
-    final allRecords = forPeriod(
-      controller.data.records,
-      period,
-      controller.now,
-    );
-    final selected = filterPlayer(allRecords, selection);
+    final selectedAll = filterPlayer(controller.data.records, selection);
+    final selected = forPeriod(selectedAll, period, controller.now);
     final stats = FlipStats.from(selected);
     final points = trend(selected, period, controller.now);
     return PageBody(
@@ -53,7 +58,15 @@ class _StatisticsPageState extends State<StatisticsPage> {
                 ChoiceChip(
                   label: Text(context.period(value)),
                   selected: period == value,
-                  onSelected: (_) => setState(() => period = value),
+                  onSelected: (_) async {
+                    final saved = await perform(
+                      context,
+                      () => controller.setPreferences(
+                        (p) => p.copyWith(statisticsPeriod: value.name),
+                      ),
+                    );
+                    if (saved && mounted) setState(() => period = value);
+                  },
                 ),
             ],
           ),
@@ -94,15 +107,21 @@ class _StatisticsPageState extends State<StatisticsPage> {
                   ),
                   (
                     context.outcome(Outcome.upright),
-                    '${stats.upright}',
+                    '${stats.upright} · ${(stats.uprightRate * 100).round()}%',
                     uprightColor,
                     Icons.check_circle_outline,
                   ),
                   (
                     context.outcome(Outcome.cap),
-                    '${stats.caps}',
+                    '${stats.caps} · ${(stats.capRate * 100).round()}%',
                     capColor,
                     Icons.north_rounded,
+                  ),
+                  (
+                    context.outcome(Outcome.miss),
+                    '${stats.misses}',
+                    attemptsColor,
+                    Icons.close_rounded,
                   ),
                   (
                     context.t('最高連続成功', 'Best streak'),
@@ -128,7 +147,16 @@ class _StatisticsPageState extends State<StatisticsPage> {
         const SizedBox(height: 14),
         _TrendCard(points, period),
         const SizedBox(height: 22),
-        _Ranking(controller.players, allRecords),
+        InsightsPanel(controller, selectedAll, period, selection),
+        Surface(
+          child: ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.leaderboard_outlined),
+            title: Text(context.t('ユーザーランキング', 'Player rankings')),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => openRankings(context, controller),
+          ),
+        ),
       ],
     );
   }
@@ -171,6 +199,7 @@ class _TrendCard extends StatelessWidget {
     Period.day => '${date.hour.toString().padLeft(2, '0')}:00',
     Period.week ||
     Period.month => MaterialLocalizations.of(context).formatShortDate(date),
+    Period.year ||
     Period.all => MaterialLocalizations.of(context).formatMonthYear(date),
   };
 
@@ -241,76 +270,4 @@ class _TrendCard extends StatelessWidget {
       ],
     ),
   );
-}
-
-class _Ranking extends StatelessWidget {
-  const _Ranking(this.players, this.records);
-  final List<Player> players;
-  final Iterable<FlipRecord> records;
-
-  @override
-  Widget build(BuildContext context) {
-    final ranking =
-        [
-          for (final player in players)
-            (
-              player,
-              FlipStats.from(records.where((r) => r.playerId == player.id)),
-            ),
-        ]..sort((a, b) {
-          final successes = b.$2.successes.compareTo(a.$2.successes);
-          if (successes != 0) return successes;
-          final rate = b.$2.rate.compareTo(a.$2.rate);
-          return rate == 0 ? a.$1.name.compareTo(b.$1.name) : rate;
-        });
-    ranking.removeWhere((entry) => entry.$2.attempts == 0);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        SectionHeading(context.t('ユーザーランキング', 'Player rankings')),
-        Surface(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          child: ranking.isEmpty
-              ? Padding(
-                  padding: const EdgeInsets.all(20),
-                  child: Text(
-                    context.t(
-                      'この期間にユーザーへ割り当てられた挑戦はありません',
-                      'No attempts assigned to players for this period',
-                    ),
-                    style: TextStyle(color: context.muted),
-                  ),
-                )
-              : Column(
-                  children: [
-                    for (final (index, (player, stats)) in ranking.indexed)
-                      ListTile(
-                        leading: PlayerAvatar(player),
-                        title: Text(
-                          '${index + 1}.  ${player.name}',
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(
-                          context.t(
-                            '${stats.attempts} 回挑戦 · ${(stats.rate * 100).round()}% 成功',
-                            '${stats.attempts} attempts · ${(stats.rate * 100).round()}% success',
-                          ),
-                        ),
-                        trailing: Text(
-                          context.t(
-                            '${stats.successes} 回成功',
-                            '${stats.successes} landed',
-                          ),
-                          style: TextStyle(
-                            color: context.signal,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-        ),
-      ],
-    );
-  }
 }

@@ -31,6 +31,22 @@ String captureMessage(BuildContext context, CaptureIssue issue) =>
         'モデルまたはセンサープロファイルが未登録です',
         'Required model or sensor profile is not configured',
       ),
+      CaptureIssue.modelFailed => context.t(
+        '端末内モデルを読み込めませんでした。キャッシュとカメラを確認して再試行してください',
+        'Could not start the on-device model. Check the app cache and camera, then retry.',
+      ),
+      CaptureIssue.noFrames => context.t(
+        'カメラから映像を取得できません。カメラを開いてください',
+        'No camera frames. Open the camera first.',
+      ),
+      CaptureIssue.noSamples => context.t(
+        'センサーから有効なデータを受信していません',
+        'No fresh sensor data has arrived',
+      ),
+      CaptureIssue.calibrationRequired => context.t(
+        '静止したボトルでセンサーを校正してください',
+        'Calibrate the sensor with the bottle standing still',
+      ),
       CaptureIssue.invalidData => context.t(
         '有効な計測データを取得できませんでした',
         'Could not obtain valid measurements',

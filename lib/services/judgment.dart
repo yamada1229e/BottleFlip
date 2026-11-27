@@ -20,6 +20,30 @@ class MeasurementFusion {
   final _acceptedIntervals = <SourceReading>[];
   final _closed = <SourceReading>[];
 
+  bool get awaitingPair => _pending.isNotEmpty;
+
+  List<MeasurementDecision> interrupt(Iterable<SourceReading> partial) {
+    final readings = [..._pending, ...partial.where((item) => item.isValid)];
+    _pending.clear();
+    final results = <MeasurementDecision>[];
+    while (readings.isNotEmpty) {
+      final reading = readings.removeAt(0);
+      final other = readings.indexWhere(
+        (candidate) =>
+            candidate.source != reading.source && _matches(candidate, reading),
+      );
+      results.add((
+        outcome: Outcome.review,
+        evidence: MeasurementEvidence(
+          rules: rules,
+          readings: [reading, if (other >= 0) readings.removeAt(other)],
+          reason: ReviewReason.interrupted,
+        ),
+      ));
+    }
+    return results;
+  }
+
   List<MeasurementDecision> add(SourceReading reading, int nowMs) {
     if (!reading.isValid ||
         reading.endMs > nowMs + toleranceMs ||

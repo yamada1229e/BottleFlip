@@ -12,7 +12,19 @@ class _NativeCamera implements CameraPort {
   @override
   bool get isOpen => false;
   @override
+  bool get hasFrame => false;
+  @override
+  String? get deviceLabel => null;
+  @override
+  CameraQuality? get requestedQuality => null;
+  @override
   bool get recording => false;
+  @override
+  bool get recordingActive => false;
+  @override
+  bool get hasPendingVideo => false;
+  @override
+  bool get supportsOverlay => false;
   @override
   bool get supportsBarcode => false;
   @override
@@ -34,9 +46,13 @@ class _NativeCamera implements CameraPort {
   @override
   Future<List<CameraChoice>> devices() async => [];
   @override
+  Future<bool> cameraPermissionGranted() async => false;
+  @override
   Future<void> open(CameraOptions options) async => throw _error;
   @override
   Future<void> close() async {}
+  @override
+  Future<void> setQuality(CameraQuality? quality) async => throw _error;
   @override
   Future<void> zoom(double value) async => throw _error;
   @override
@@ -47,7 +63,10 @@ class _NativeCamera implements CameraPort {
   Future<void> beginRecording({
     required bool microphone,
     required String mime,
+    RecordingOverlay Function()? overlay,
   }) async => throw _error;
+  @override
+  Future<void> downloadPendingVideo() async => throw _error;
   @override
   Future<VideoEntry> endRecording({
     required String id,
@@ -87,6 +106,15 @@ class _NativeVideos implements VideoLibrary {
   Future<MediaLink> play(String id) async => throw _error;
   @override
   Future<void> download(String id) async => throw _error;
+  @override
+  bool get canCut => false;
+  @override
+  Future<VideoEntry> cut(
+    String id,
+    String newId,
+    int startMs,
+    int endMs,
+  ) async => throw _error;
   @override
   Future<void> favorite(String id, bool value) async => throw _error;
   @override

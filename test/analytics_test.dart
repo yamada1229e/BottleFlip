@@ -48,7 +48,28 @@ void main() {
         progress.singleWhere((item) => item.badge.name == name);
 
     final before = achievements([first, second, third]);
-    expect(before.length, 20);
+    expect(before.take(20).map((item) => item.badge.id), [
+      'FIRST FLIP',
+      'BRONZE',
+      'SILVER',
+      'GOLD',
+      'PLATINUM',
+      'DIAMOND',
+      'LEGEND',
+      'DOUBLE',
+      'TRIPLE',
+      'PERFECT 5',
+      'PERFECT 10',
+      'PERFECT 20',
+      'CAP FIRST',
+      'CAP BRONZE',
+      'CAP SILVER',
+      'CAP GOLD',
+      'CAP DOUBLE',
+      'CAP TRIPLE',
+      'CAP MASTER',
+      'CAP GOD',
+    ]);
     expect(badge(before, 'CAP DOUBLE').unlocked, isFalse);
     final corrected = second.correct(Outcome.cap, DateTime(2026, 11, 30));
     final after = achievements([first, corrected, third]);
