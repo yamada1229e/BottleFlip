@@ -1,2 +1,5 @@
 /android/gradlew text eol=lf
 /.githooks/pre-commit text eol=lf
+
+# Keep the bytes of SHA-256-pinned distribution assets identical on Windows.
+/web/vision/** -text
