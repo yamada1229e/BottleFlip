@@ -6,8 +6,8 @@ import 'package:bottleflip/services/snapshot.dart';
 import 'package:bottleflip/services/storage.dart';
 import 'package:web/web.dart' as web;
 
-Future<web.IDBDatabase> openLegacy([String? snapshot]) {
-  final request = web.window.indexedDB.open('bottleflip', 1);
+Future<web.IDBDatabase> openLegacy([String? snapshot, int version = 1]) {
+  final request = web.window.indexedDB.open('bottleflip', version);
   final done = Completer<web.IDBDatabase>();
   var created = false;
   request.onupgradeneeded = ((web.Event _) {
@@ -64,15 +64,17 @@ Future<void> verifyIndexedDbUpgrade() async {
       store.loadPrevious().players.single.id == 'previous',
       'Undo snapshot was lost',
     );
-    try {
-      final reopened = await openLegacy();
-      reopened.close();
-      throw StateError('Legacy version unexpectedly reopened');
-    } on StateError catch (error) {
-      check(
-        error.message == 'VersionError',
-        'Legacy connection was not rejected by the schema version',
-      );
+    for (final legacyVersion in [1, 2]) {
+      try {
+        final reopened = await openLegacy(null, legacyVersion);
+        reopened.close();
+        throw StateError('Legacy version unexpectedly reopened');
+      } on StateError catch (error) {
+        check(
+          error.message == 'VersionError',
+          'Legacy connection was not rejected by the schema version',
+        );
+      }
     }
     var refused = false;
     try {
@@ -86,6 +88,35 @@ Future<void> verifyIndexedDbUpgrade() async {
       (await LocalFlipStore().load()).players.single.id == 'previous',
       'Undo failed after migration',
     );
+    final rival = LocalFlipStore();
+    await rival.load();
+    final upgraded = FlipData(
+      bottles: [BottleProfile(id: 'bottle', name: 'Water')],
+    );
+    await store.save(upgraded, kind: SnapshotWrite.restore);
+    try {
+      await rival.save(FlipData());
+      throw StateError('Concurrent tab overwrote a newer snapshot');
+    } on SnapshotConflict catch (conflict) {
+      check(
+        conflict.latest.bottles.single.name == 'Water',
+        'Stale tab lost data',
+      );
+    }
+    final reopened = LocalFlipStore();
+    check(
+      (await reopened.load()).archiveVersion == 2,
+      'New data did not persist',
+    );
+    check(
+      reopened.loadPrevious().players.single.id == 'previous',
+      'Undo copy lost',
+    );
+    await reopened.save(
+      reopened.loadPrevious(),
+      kind: SnapshotWrite.undoRestore,
+    );
+    check((await store.load()).archiveVersion == 1, 'Undo did not restore v1');
   } finally {
     legacy.close();
   }

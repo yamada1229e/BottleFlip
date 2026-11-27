@@ -11,11 +11,13 @@ const entry = String.raw`
 import 'dart:js_interop';
 import 'package:web/web.dart' as web;
 import '../../test/support/indexeddb_browser.dart';
+import '../../test/support/capture_browser.dart';
 
 Future<void> main() async {
-  var result = 'PASS: IndexedDB migration, legacy writer rejection and undo';
+  var result = 'PASS: IndexedDB migration, legacy writer rejection, undo, camera permission and local recording';
   try {
     await verifyIndexedDbUpgrade();
+    await verifyBrowserCapture();
   } catch (error, stack) {
     result = 'FAIL: $error\n$stack';
   }
@@ -54,7 +56,10 @@ async function runInChrome(scratch, env, bundle) {
   const server = createServer((request, response) => {
     if (request.url === "/" && request.method === "GET") {
       response.setHeader("Content-Type", "text/html; charset=utf-8");
-      response.end('<!doctype html><body><script defer src="/test.js"></script></body>');
+      response.end('<!doctype html><body><script src="/fixture.js"></script><script defer src="/test.js"></script></body>');
+    } else if (request.url === "/fixture.js" && request.method === "GET") {
+      response.setHeader("Content-Type", "text/javascript");
+      response.end("let denied = false; window.audioRequests = 0; window.denyTestCamera = value => denied = value; const media = navigator.mediaDevices; const get = media.getUserMedia.bind(media); media.getUserMedia = constraints => { if (constraints.audio) window.audioRequests++; if (denied) return Promise.reject(new DOMException('Test denied camera access', 'NotAllowedError')); return get(constraints); };");
     } else if (request.url === "/test.js" && request.method === "GET") {
       response.setHeader("Content-Type", "text/javascript");
       response.end(bundle);
@@ -78,6 +83,7 @@ async function runInChrome(scratch, env, bundle) {
     "--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking",
     "--disable-component-update", "--disable-sync", "--no-default-browser-check",
     "--disable-extensions", "--no-proxy-server", "--remote-debugging-port=0",
+    "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
     "--user-data-dir=" + join(scratch, "browser"), "http://127.0.0.1:" + server.address().port + "/",
   ], { env, stdio: "ignore", windowsHide: true });
   const exited = new Promise(resolve => browser.on("close", resolve));

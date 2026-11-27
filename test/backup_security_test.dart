@@ -3,7 +3,9 @@ import 'dart:math';
 
 import 'package:bottleflip/domain/backup_limits.dart';
 import 'package:bottleflip/domain/models.dart';
-import 'package:bottleflip/services/sensor.dart';
+
+import 'support/legacy_sensor.dart';
+
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -34,7 +36,7 @@ void main() {
       () => FlipData.decode(tooDeep),
       throwsA(isA<BackupLimitException>()),
     );
-      final bracketsInString = jsonEncode({'label': '"\\$tooDeep🍶'});
+    final bracketsInString = jsonEncode({'label': '"\\$tooDeep🍶'});
     expect(
       () => BackupLimits.inspect(bracketsInString, importing: true),
       returnsNormally,

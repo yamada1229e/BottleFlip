@@ -5,17 +5,29 @@ import 'dart:typed_data';
 import 'backup_limits.dart';
 
 part 'backup_stream.dart';
+part 'measurement.dart';
 
 enum Outcome {
   upright,
   cap,
   miss,
-  excluded;
+  excluded,
+  review;
 
+  bool get isAttempt => this != excluded && this != review;
   bool get isSuccess => this == upright || this == cap;
 }
 
-enum CaptureMode { manual, automatic, offline }
+enum CaptureMode {
+  manual,
+  automatic,
+  offline,
+  camera,
+  ble,
+  hybrid;
+
+  bool get isLive => this == camera || this == ble || this == hybrid;
+}
 
 enum Notice { achievement, lowBattery, disconnected, synced }
 
@@ -199,6 +211,10 @@ class FlipRecord {
     required this.original,
     this.engineVersion,
     this.trace,
+    this.evidence,
+    this.bottleId,
+    this.bottleName,
+    this.waterMl,
     Iterable<Correction> corrections = const [],
   }) : corrections = List.unmodifiable(corrections);
 
@@ -208,6 +224,9 @@ class FlipRecord {
   final CaptureMode mode;
   final Outcome original;
   final SensorTrace? trace;
+  final MeasurementEvidence? evidence;
+  final String? bottleId, bottleName;
+  final int? waterMl;
   final List<Correction> corrections;
 
   Outcome get outcome =>
@@ -228,6 +247,10 @@ class FlipRecord {
     original: original,
     engineVersion: engineVersion,
     trace: trace,
+    evidence: evidence,
+    bottleId: bottleId,
+    bottleName: bottleName,
+    waterMl: waterMl,
     corrections: history,
   );
 
@@ -243,6 +266,12 @@ class FlipRecord {
     mode: CaptureMode.values.byName(json['mode'] as String),
     original: Outcome.values.byName(json['original'] as String),
     engineVersion: json['engineVersion'] as String?,
+    evidence: json['evidence'] == null
+        ? null
+        : MeasurementEvidence.fromJson(json['evidence'] as Json),
+    bottleId: json['bottleId'] == null ? null : _id(json['bottleId']),
+    bottleName: json['bottleName'] as String?,
+    waterMl: json['waterMl'] as int?,
     trace:
         decodedTrace ??
         (json['trace'] == null
@@ -263,6 +292,10 @@ class FlipRecord {
     'mode': mode.name,
     'original': original.name,
     'engineVersion': engineVersion,
+    if (evidence != null) 'evidence': evidence!.toJson(),
+    if (bottleId != null) 'bottleId': bottleId,
+    if (bottleName != null) 'bottleName': bottleName,
+    if (waterMl != null) 'waterMl': waterMl,
     if (includeSeries || trace == null) 'trace': trace?.toJson(),
     if (includeSeries)
       'corrections': corrections.map((value) => value.toJson()).toList(),
@@ -337,27 +370,47 @@ class Preferences {
 class FlipData {
   FlipData({
     Iterable<Player> players = const [],
+    Iterable<BottleProfile> bottles = const [],
     Iterable<FlipRecord> records = const [],
     Iterable<FlipRecord> pending = const [],
     this.preferences = const Preferences(),
   }) : players = List.unmodifiable(players),
+       bottles = List.unmodifiable(bottles),
        records = List.unmodifiable(records),
        pending = List.unmodifiable(pending);
 
-  static const formatVersion = 1;
+  static const formatVersion = 2;
+  static bool supportsVersion(Object? version) =>
+      version == 1 || version == formatVersion;
+
+  int get archiveVersion =>
+      bottles.isNotEmpty || records.any(_isNew) || pending.any(_isNew)
+      ? formatVersion
+      : 1;
+  static bool _isNew(FlipRecord record) =>
+      record.mode.isLive ||
+      record.evidence != null ||
+      record.bottleId != null ||
+      record.bottleName != null ||
+      record.waterMl != null ||
+      record.original == Outcome.review ||
+      record.corrections.any((item) => item.outcome == Outcome.review);
 
   final List<Player> players;
+  final List<BottleProfile> bottles;
   final List<FlipRecord> records;
   final List<FlipRecord> pending;
   final Preferences preferences;
 
   FlipData copyWith({
     Iterable<Player>? players,
+    Iterable<BottleProfile>? bottles,
     Iterable<FlipRecord>? records,
     Iterable<FlipRecord>? pending,
     Preferences? preferences,
   }) => FlipData(
     players: players ?? this.players,
+    bottles: bottles ?? this.bottles,
     records: records ?? this.records,
     pending: pending ?? this.pending,
     preferences: preferences ?? this.preferences,
@@ -380,7 +433,7 @@ class FlipData {
   static FlipData _decode(String source, {required bool importing}) {
     BackupLimits.inspect(source, importing: importing);
     final json = jsonDecode(source) as Json;
-    if (json['format'] != 'bottleflip' || json['version'] != formatVersion) {
+    if (json['format'] != 'bottleflip' || !supportsVersion(json['version'])) {
       throw const FormatException('Unsupported backup version');
     }
     final playerItems = json['players'] as List;
@@ -415,6 +468,7 @@ class FlipData {
     ];
     return FlipData(
       players: players.values,
+      bottles: _readBottles(json['bottles'] as List? ?? const []),
       records: parseRecords(recordItems),
       pending: parseRecords(pendingItems),
       preferences: Preferences.fromJson(json['preferences'] as Json),
@@ -424,7 +478,9 @@ class FlipData {
   String encode({bool pretty = false}) {
     final json = {
       'format': 'bottleflip',
-      'version': formatVersion,
+      'version': archiveVersion,
+      if (bottles.isNotEmpty)
+        'bottles': bottles.map((bottle) => bottle.toJson()).toList(),
       'players': players.map((value) => value.toJson()).toList(),
       'records': records.map((value) => value.toJson()).toList(),
       'pending': pending.map((value) => value.toJson()).toList(),
@@ -433,6 +489,18 @@ class FlipData {
     return (pretty ? const JsonEncoder.withIndent('  ') : const JsonEncoder())
         .convert(json);
   }
+}
+
+List<BottleProfile> _readBottles(List<dynamic> values) {
+  final bottles = <String, BottleProfile>{};
+  for (final value in values) {
+    final bottle = BottleProfile.fromJson(value as Json);
+    if (bottles.containsKey(bottle.id)) {
+      throw const FormatException('Duplicate bottle');
+    }
+    bottles[bottle.id] = bottle;
+  }
+  return bottles.values.toList();
 }
 
 class _RecordBudget {
@@ -468,6 +536,11 @@ extension on FlipRecord {
     _checkIdLength(sessionId);
     _checkIdLength(playerId);
     _checkIdLength(engineVersion);
+    _checkIdLength(bottleId);
+    if ((bottleName?.length ?? 0) > 80 ||
+        (waterMl != null && (waterMl! < 0 || waterMl! > 100000))) {
+      throw const FormatException('Invalid bottle metadata');
+    }
     final measurements = trace;
     if (measurements != null) {
       _checkIdLength(measurements.deviceId);

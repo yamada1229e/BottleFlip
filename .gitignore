@@ -62,6 +62,9 @@ service-account*.json
 # Local backups and device data
 bottleflip-backup*.json
 bottleflip-feedback*.json
+bottleflip-video-*.webm
+bottleflip-video-*.mp4
+bottleflip-video-*.mov
 bottleflip.json
 bottleflip.json.*
 /data.json

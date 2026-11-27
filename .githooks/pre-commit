@@ -9,6 +9,8 @@ paths=$(git ls-files --cached --ignored \
   --exclude='*.mobileprovision' --exclude='*.provisionprofile' \
   --exclude='*.p8' --exclude='.netrc' --exclude='credentials.json' \
   --exclude='bottleflip-backup*.json' --exclude='bottleflip-feedback*.json' \
+  --exclude='bottleflip-video-*.webm' --exclude='bottleflip-video-*.mp4' \
+  --exclude='bottleflip-video-*.mov' \
   --exclude='bottleflip.json' --exclude='bottleflip.json.*' --exclude='/data.json' \
   --exclude='service-account*.json')
 if [ -n "$paths" ]; then

@@ -5,7 +5,6 @@ import 'domain/models.dart';
 import 'services/backups.dart';
 import 'services/controller.dart';
 import 'services/platform.dart' as platform;
-import 'services/sensor.dart';
 import 'services/storage.dart';
 import 'services/snapshot.dart';
 import 'ui/app.dart';
@@ -32,12 +31,7 @@ class _BootstrapState extends State<_Bootstrap> {
 
   Future<FlipController> _create() async {
     final data = await _store.load();
-    return _controller = FlipController(
-      store: _store,
-      data: data,
-      sensor: DemoSensor(),
-      engine: const DemoJudgment(),
-    );
+    return _controller = FlipController(store: _store, data: data);
   }
 
   Future<void> _recover(

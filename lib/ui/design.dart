@@ -49,6 +49,7 @@ extension DesignContext on BuildContext {
     Outcome.cap => t('キャップ成功', 'Cap landing'),
     Outcome.miss => t('失敗', 'Miss'),
     Outcome.excluded => t('フリップなし', 'No flip'),
+    Outcome.review => t('要確認', 'Needs review'),
   };
 
   String mode(CaptureMode value, {bool demo = false}) => switch (value) {
@@ -57,6 +58,9 @@ extension DesignContext on BuildContext {
     CaptureMode.offline when demo => t('オフライン計測（デモ）', 'Offline (demo)'),
     CaptureMode.automatic => t('自動計測', 'Automatic'),
     CaptureMode.offline => t('オフライン計測', 'Offline capture'),
+    CaptureMode.camera => t('AIカメラ計測', 'AI camera'),
+    CaptureMode.ble => t('BLEセンサー計測', 'BLE sensor'),
+    CaptureMode.hybrid => t('ハイブリッド計測', 'Hybrid measurement'),
   };
 
   String notice(Notice value) => switch (value) {
@@ -111,7 +115,7 @@ Color outcomeColor(Outcome outcome) => switch (outcome) {
   Outcome.upright => uprightColor,
   Outcome.cap => capColor,
   Outcome.miss => attemptsColor,
-  Outcome.excluded => const Color(0xff9898a3),
+  Outcome.excluded || Outcome.review => const Color(0xff9898a3),
 };
 
 IconData outcomeIcon(Outcome outcome) => switch (outcome) {
@@ -119,6 +123,7 @@ IconData outcomeIcon(Outcome outcome) => switch (outcome) {
   Outcome.cap => Icons.north_rounded,
   Outcome.miss => Icons.close_rounded,
   Outcome.excluded => Icons.remove_rounded,
+  Outcome.review => Icons.help_outline_rounded,
 };
 
 ThemeData bottleTheme(Brightness brightness) {

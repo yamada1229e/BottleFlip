@@ -2,12 +2,13 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
-import '../domain/models.dart';
+import '../services/capture_ports.dart';
 import '../services/controller.dart';
+import 'capture_labels.dart';
 import 'design.dart';
 import 'graphics.dart';
 
-void openDevice(BuildContext context, FlipController controller) =>
+Future<void> openDevice(BuildContext context, FlipController controller) =>
     Navigator.of(context)
         .push(MaterialPageRoute<void>(builder: (_) => _DevicePage(controller)));
 
@@ -20,20 +21,24 @@ class _DevicePage extends StatefulWidget {
 }
 
 class _DevicePageState extends State<_DevicePage> {
-  bool busy = false;
-  int? _lastSyncCount;
+  bool _busy = false;
 
-  Future<void> _run(
-    Future<void> Function() operation, {
-    String? feedback,
-  }) async {
-    if (busy) return;
-    setState(() => busy = true);
+  Future<void> _run(FutureOr<void> Function() action) async {
+    if (_busy) return;
+    setState(() => _busy = true);
     try {
-      final success = await perform(context, operation);
-      if (success && feedback != null && mounted) message(context, feedback);
+      await action();
+    } on CaptureException catch (error) {
+      if (mounted) message(context, captureMessage(context, error.issue));
+    } catch (_) {
+      if (mounted) {
+        message(
+          context,
+          context.t('操作に失敗しました', 'Could not complete the action'),
+        );
+      }
     } finally {
-      if (mounted) setState(() => busy = false);
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -43,206 +48,111 @@ class _DevicePageState extends State<_DevicePage> {
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
-        final connected = controller.status.connected;
-        final settings = controller.preferences;
-        final pending = controller.data.pending.length;
+        final status = controller.status;
+        final unavailable = controller.ble.unavailable;
         return Scaffold(
-          appBar: AppBar(title: Text(context.t('デバイス管理', 'Manage device'))),
+          appBar: AppBar(title: Text(context.t('BLE デバイス', 'BLE device'))),
           body: PageBody(
-            storageKey: 'device',
+            storageKey: 'ble-device',
             children: [
-              PageHeading(context.t('センサー', 'Sensor')),
               Surface(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    SectionHeading(
-                      context.t('デモセンサー', 'Demo sensor'),
-                      trailing: StatusPill(
-                        connected
-                            ? context.t('デモ接続中', 'Demo connected')
-                            : context.t('未接続', 'Disconnected'),
-                        color: connected ? uprightColor : playerColors[3],
-                        icon: Icons.bluetooth_rounded,
-                      ),
-                    ),
                     Text(
-                      context.t(
-                        '実機は未接続です。デモセンサーは疑似データを生成します。',
-                        'Hardware is disconnected. The demo sensor produces synthetic data.',
-                      ),
-                      style: TextStyle(color: context.muted, height: 1.45),
+                      status.name ?? context.t('デバイス未選択', 'No device selected'),
                     ),
-                    const SizedBox(height: 10),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(context.t('デモモード', 'Demo mode')),
-                      value: settings.demoEnabled,
-                      onChanged: busy
-                          ? null
-                          : (value) => _run(
-                              () => controller.setPreferences(
-                                (p) => p.copyWith(demoEnabled: value),
-                              ),
-                            ),
+                    const SizedBox(height: 6),
+                    StatusPill(
+                      status.connected
+                          ? context.t('接続中', 'Connected')
+                          : context.t('未接続', 'Disconnected'),
+                      color: status.connected ? uprightColor : attemptsColor,
+                      icon: Icons.bluetooth,
                     ),
-                    if (settings.demoEnabled) ...[
-                      const SizedBox(height: 5),
-                      Wrap(
-                        spacing: 7,
-                        runSpacing: 7,
-                        children: [
-                          StatusPill(controller.deviceName, color: capColor),
-                          StatusPill(
-                            controller.deviceId,
-                            color: playerColors[3],
-                          ),
-                          if (controller.status.battery case final battery?)
-                            StatusPill(
-                              '$battery%',
-                              color: battery <= 20
-                                  ? attemptsColor
-                                  : uprightColor,
-                              icon: Icons.battery_std_rounded,
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          FilledButton.icon(
-                            onPressed: busy
-                                ? null
-                                : () => _run(
-                                    connected
-                                        ? controller.disconnect
-                                        : controller.connect,
-                                  ),
-                            icon: Icon(
-                              connected
-                                  ? Icons.bluetooth_disabled_rounded
-                                  : Icons.bluetooth_connected_rounded,
-                            ),
-                            label: Text(
-                              connected
-                                  ? context.t('切断', 'Disconnect')
-                                  : context.t('デモに接続', 'Connect demo'),
-                            ),
-                          ),
-                          if (connected) ...[
-                            OutlinedButton.icon(
-                              onPressed: busy
-                                  ? null
-                                  : () => _run(
-                                      controller.calibrate,
-                                      feedback: context.t(
-                                        'デモセンサーをキャリブレーションしました',
-                                        'Demo sensor calibrated',
-                                      ),
-                                    ),
-                              icon: const Icon(
-                                Icons.center_focus_strong_rounded,
-                              ),
-                              label: Text(context.t('キャリブレーション', 'Calibrate')),
-                            ),
-                            OutlinedButton.icon(
-                              onPressed: busy ? null : controller.previewMotion,
-                              icon: const Icon(Icons.sensors_rounded),
-                              label: Text(
-                                context.t(
-                                  '疑似センサーを動かす',
-                                  'Preview sensor motion',
-                                ),
-                              ),
-                            ),
-                            TextButton(
-                              onPressed: busy ? null : controller.simulateDrop,
-                              child: Text(
-                                context.t(
-                                  '接続切断をシミュレート',
-                                  'Simulate connection loss',
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              const SizedBox(height: 14),
-              Surface(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    SectionHeading(context.t('接続と同期', 'Connection & sync')),
-                    Text(
-                      context.t('$pending 件の同期待ち', '$pending awaiting sync'),
-                      style: TextStyle(color: context.muted),
+                    if (status.battery case final battery?)
+                      Text(context.t('バッテリー $battery%', 'Battery $battery%')),
+                    if (unavailable ?? status.issue case final issue?)
+                      Text(captureMessage(context, issue)),
+                    if (_busy) const LinearProgressIndicator(),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton(
+                          onPressed:
+                              _busy || unavailable != null || status.connected
+                              ? null
+                              : () => _run(controller.ble.select),
+                          child: Text(context.t('デバイスを探す', 'Find a device')),
+                        ),
+                        OutlinedButton(
+                          onPressed:
+                              _busy ||
+                                  unavailable != null ||
+                                  status.connected ||
+                                  status.name == null
+                              ? null
+                              : () => _run(controller.ble.reconnect),
+                          child: Text(context.t('再接続', 'Reconnect')),
+                        ),
+                        OutlinedButton(
+                          onPressed: _busy || !status.connected
+                              ? null
+                              : () => _run(controller.disconnectBle),
+                          child: Text(context.t('切断', 'Disconnect')),
+                        ),
+                      ],
                     ),
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
-                      title: Text(context.t('自動再接続', 'Auto reconnect')),
-                      value: settings.autoReconnect,
-                      onChanged: busy
+                      value: controller.preferences.autoReconnect,
+                      title: Text(
+                        context.t(
+                          '切断後に再接続を試す',
+                          'Try to reconnect after a drop',
+                        ),
+                      ),
+                      onChanged: _busy
                           ? null
                           : (value) => _run(
                               () => controller.setPreferences(
-                                (p) => p.copyWith(autoReconnect: value),
+                                (settings) =>
+                                    settings.copyWith(autoReconnect: value),
                               ),
                             ),
                     ),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(context.t('自動同期', 'Auto sync')),
-                      value: settings.autoSync,
-                      onChanged: busy
-                          ? null
-                          : (value) => _run(
-                              () => controller.setPreferences(
-                                (p) => p.copyWith(autoSync: value),
-                              ),
-                            ),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: !connected || busy
-                          ? null
-                          : () => _run(() async {
-                              setState(() => _lastSyncCount = null);
-                              final count = await controller.sync(
-                                notify: false,
-                              );
-                              if (mounted) {
-                                setState(() => _lastSyncCount = count);
-                              }
-                            }),
-                      icon: const Icon(Icons.sync_rounded),
-                      label: Text(context.t('手動同期', 'Sync now')),
-                    ),
-                    if (_lastSyncCount case final count?)
-                      Semantics(
-                        liveRegion: true,
+                    if (status.ready)
+                      OutlinedButton(
+                        onPressed: _busy || controller.session != null
+                            ? null
+                            : () => _run(controller.calibrate),
                         child: Text(
-                          count == 0
-                              ? context.t('新しい記録はありません', 'No new records')
-                              : context.t(
-                                  '$count 件を同期しました',
-                                  'Synced $count records',
-                                ),
-                          textAlign: TextAlign.center,
-                          style: TextStyle(color: context.muted),
+                          controller.calibrated
+                              ? context.t('再校正', 'Recalibrate')
+                              : context.t('直立状態で校正', 'Calibrate upright'),
                         ),
                       ),
                   ],
                 ),
               ),
-              if (connected) ...[
-                const SizedBox(height: 14),
-                _LiveGraphs(controller.liveFrames),
-              ],
+              if (status.ready) _LiveSamples(controller.ble.samples),
+              if (controller.data.pending.isNotEmpty)
+                Surface(
+                  child: ListTile(
+                    leading: const Icon(Icons.history),
+                    title: Text(
+                      context.t(
+                        '旧版の保留記録を確定',
+                        'Import pending records from older versions',
+                      ),
+                    ),
+                    onTap: _busy
+                        ? null
+                        : () => _run(controller.publishLegacyPending),
+                  ),
+                ),
             ],
           ),
         );
@@ -251,83 +161,65 @@ class _DevicePageState extends State<_DevicePage> {
   }
 }
 
-class _LiveGraphs extends StatefulWidget {
-  const _LiveGraphs(this.stream);
-  final Stream<SensorFrame> stream;
+class _LiveSamples extends StatefulWidget {
+  const _LiveSamples(this.samples);
+  final Stream<MotionSample> samples;
 
   @override
-  State<_LiveGraphs> createState() => _LiveGraphsState();
+  State<_LiveSamples> createState() => _LiveSamplesState();
 }
 
-class _LiveGraphsState extends State<_LiveGraphs> {
-  final _frames = <SensorFrame>[];
-  late final StreamSubscription<SensorFrame> _subscription;
+class _LiveSamplesState extends State<_LiveSamples> {
+  final _frames = <MotionSample>[];
+  late final StreamSubscription<MotionSample> _subscription;
+  Timer? _redraw;
 
   @override
   void initState() {
     super.initState();
-    _subscription = widget.stream.listen((frame) {
-      if (mounted) {
-        setState(() {
-          if (_frames.length >= 48) _frames.removeAt(0);
-          _frames.add(frame);
-        });
-      }
+    _subscription = widget.samples.listen((sample) {
+      _frames.add(sample);
+      if (_frames.length > 100) _frames.removeAt(0);
+      _redraw ??= Timer(const Duration(milliseconds: 100), () {
+        _redraw = null;
+        if (mounted) setState(() {});
+      });
     });
   }
 
   @override
   void dispose() {
-    _subscription.cancel();
+    _redraw?.cancel();
+    unawaited(_subscription.cancel());
     super.dispose();
   }
+
+  Widget _plot(List<List<double>> values) => LineGraph(
+    symmetric: true,
+    colors: const [attemptsColor, uprightColor, capColor],
+    series: values,
+  );
 
   @override
   Widget build(BuildContext context) => Surface(
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        SectionHeading(context.t('リアルタイム加速度 (g)', 'Live acceleration (g)')),
-        const _AxisLegend(),
-        LineGraph(
-          symmetric: true,
-          colors: const [attemptsColor, uprightColor, capColor],
-          series: [
-            [for (final frame in _frames) frame.ax],
-            [for (final frame in _frames) frame.ay],
-            [for (final frame in _frames) frame.az],
-          ],
-        ),
-        const SizedBox(height: 20),
-        SectionHeading(context.t('リアルタイムジャイロ (°/秒)', 'Live gyroscope (°/s)')),
-        const _AxisLegend(),
-        LineGraph(
-          symmetric: true,
-          colors: const [attemptsColor, uprightColor, capColor],
-          series: [
-            [for (final frame in _frames) frame.gx],
-            [for (final frame in _frames) frame.gy],
-            [for (final frame in _frames) frame.gz],
-          ],
-        ),
+        SectionHeading(context.t('加速度 (g)', 'Acceleration (g)')),
+        _plot([
+          [for (final sample in _frames) sample.ax],
+          [for (final sample in _frames) sample.ay],
+          [for (final sample in _frames) sample.az],
+        ]),
+        if (_frames.any((sample) => sample.gx != null)) ...[
+          SectionHeading(context.t('角速度 (°/秒)', 'Angular velocity (°/s)')),
+          _plot([
+            _frames.map((sample) => sample.gx).whereType<double>().toList(),
+            _frames.map((sample) => sample.gy).whereType<double>().toList(),
+            _frames.map((sample) => sample.gz).whereType<double>().toList(),
+          ]),
+        ],
       ],
     ),
-  );
-}
-
-class _AxisLegend extends StatelessWidget {
-  const _AxisLegend();
-
-  @override
-  Widget build(BuildContext context) => Wrap(
-    spacing: 8,
-    children: [
-      for (final (label, color) in const [
-        ('X', attemptsColor),
-        ('Y', uprightColor),
-        ('Z', capColor),
-      ])
-        StatusPill(label, color: color),
-    ],
   );
 }

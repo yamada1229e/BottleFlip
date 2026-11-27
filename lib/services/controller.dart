@@ -1,62 +1,90 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
 import '../domain/analytics.dart';
 import '../domain/models.dart';
-import 'sensor.dart';
+import 'capture_platform.dart';
+import 'capture_ports.dart';
+import 'judgment.dart';
+import 'motion.dart';
 import 'storage.dart';
+import 'vision.dart';
 
 class PracticeSession {
-  const PracticeSession(this.id, this.mode, this.playerId);
+  const PracticeSession(
+    this.id,
+    this.mode,
+    this.playerId, {
+    this.bottle,
+    this.waterMl,
+  });
   final String id;
   final CaptureMode mode;
   final String? playerId;
+  final BottleProfile? bottle;
+  final int? waterMl;
 
-  PracticeSession assign(String? player) => PracticeSession(id, mode, player);
+  PracticeSession assign(String? player) =>
+      PracticeSession(id, mode, player, bottle: bottle, waterMl: waterMl);
 }
 
 class AppEvent {
-  const AppEvent({this.notice, this.badges = const [], this.error});
+  const AppEvent({
+    this.notice,
+    this.badges = const [],
+    this.error,
+    this.interruption,
+  });
   final Notice? notice;
   final List<BadgeProgress> badges;
   final Object? error;
+  final CaptureIssue? interruption;
 }
 
 class FlipController extends ChangeNotifier {
   FlipController({
     required this._store,
     required this._data,
-    required SensorDevice sensor,
-    required this._engine,
+    CameraPort? camera,
+    BlePort? ble,
+    VideoLibrary? videos,
+    this._inference,
     this._clock = DateTime.now,
-  }) : _sensor = sensor {
-    _status = sensor.status;
-    _statuses = sensor.statusChanges.listen(_onStatus);
-    _captures = sensor.captures.listen((capture) {
-      final current = session;
-      if (current?.mode != CaptureMode.automatic ||
-          !preferences.demoEnabled && sensor.isDemo) {
-        return;
-      }
-      unawaited(
-        _report(Future.sync(() => _add(_fromCapture(capture, current!)))),
-      );
-    });
+  }) : camera = camera ?? createCamera(),
+       ble = ble ?? createBle(),
+       videos = videos ?? createVideoLibrary() {
+    _bleStatus = this.ble.changes.listen(_onBle);
+    _samples = this.ble.samples.listen(_onMotion);
+    _cameraFault = this.camera.faults.listen(_onCameraFault);
   }
 
   final FlipStore _store;
-  final SensorDevice _sensor;
-  final JudgmentEngine _engine;
+  final CameraPort camera;
+  final BlePort ble;
+  final VideoLibrary videos;
+  final BottleInference? _inference;
   final DateTime Function() _clock;
   final _random = Random.secure();
   final _events = StreamController<AppEvent>.broadcast();
-  late final StreamSubscription<DeviceStatus> _statuses;
-  late final StreamSubscription<SensorCapture> _captures;
-  late DeviceStatus _status;
-  Timer? _reconnect;
+  final _recentMotion = Queue<MotionSample>();
+  late final StreamSubscription<BleStatus> _bleStatus;
+  late final StreamSubscription<MotionSample> _samples;
+  late final StreamSubscription<CaptureIssue> _cameraFault;
   Future<void> _writes = Future.value();
+  Timer? _tick, _reconnect;
+  Stopwatch? _sessionTime;
+  DateTime? _started;
+  MeasurementFusion? _fusion;
+  SensorTimeline? _sensorTime;
+  MotionFlipDetector? _motion;
+  MotionCalibration? _calibration;
+  VisionTracker? _vision;
+  List<TrackedBottle> _targets = const [];
+  bool _readingFrame = false;
+  bool _replacing = false;
   bool _disposed = false;
   int _counter = 0;
   FlipData _data;
@@ -66,13 +94,27 @@ class FlipController extends ChangeNotifier {
   bool get canUndoRestore => _store.hasPrevious;
   Preferences get preferences => _data.preferences;
   List<Player> get players => _data.players;
+  List<BottleProfile> get bottles => _data.bottles;
   DateTime get now => _clock();
-  DeviceStatus get status => _status;
-  String get deviceName => _sensor.name;
-  String get deviceId => _sensor.id;
-  bool get isDemoDevice => _sensor.isDemo;
-  Stream<SensorFrame> get liveFrames => _sensor.liveFrames;
+  BleStatus get status => ble.status;
+  bool get hasCameraModel => _inference != null;
+  bool get calibrated => _calibration != null;
+  List<TrackedBottle> get targets => _targets;
   Stream<AppEvent> get events => _events.stream;
+
+  CaptureIssue? unavailable(CaptureMode mode) => switch (mode) {
+    CaptureMode.camera =>
+      camera.unavailable ??
+          (hasCameraModel ? null : CaptureIssue.profileMissing),
+    CaptureMode.ble =>
+      ble.unavailable ?? (status.ready ? null : CaptureIssue.profileMissing),
+    CaptureMode.hybrid =>
+      unavailable(CaptureMode.camera) ?? unavailable(CaptureMode.ble),
+    _ => CaptureIssue.unavailable,
+  };
+
+  BottleProfile? bottle(String? id) =>
+      bottles.where((item) => item.id == id).firstOrNull;
 
   Player? player(String? id) {
     for (final player in players) {
@@ -145,28 +187,8 @@ class FlipController extends ChangeNotifier {
     }
   }
 
-  Future<void> _report(Future<void> operation) async {
-    try {
-      await operation;
-    } catch (error) {
-      if (!_disposed) _events.add(AppEvent(error: error));
-    }
-  }
-
-  Future<void> setPreferences(Preferences Function(Preferences) update) async {
-    late Preferences previous;
-    await _write((data) {
-      previous = data.preferences;
-      return data.copyWith(preferences: update(previous));
-    });
-    if (previous.demoEnabled && !preferences.demoEnabled && _sensor.isDemo) {
-      await disconnect();
-      if (session != null) await finish();
-    }
-    if (!previous.autoSync && preferences.autoSync && status.connected) {
-      await sync();
-    }
-  }
+  Future<void> setPreferences(Preferences Function(Preferences) update) =>
+      _write((data) => data.copyWith(preferences: update(data.preferences)));
 
   Future<void> savePlayer(String? id, String name, int avatar, int color) {
     final player = Player(id ?? _id(), name.trim(), avatar, color);
@@ -196,77 +218,269 @@ class FlipController extends ChangeNotifier {
     }
   }
 
-  Future<void> start(CaptureMode mode, String? playerId) async {
-    if (mode == CaptureMode.manual) {
-      throw ArgumentError('Manual capture is unavailable');
+  Future<void> saveBottle({
+    String? id,
+    required String name,
+    String? barcode,
+    String maker = '',
+    int? capacityMl,
+    bool favorite = false,
+    bool autoTune = false,
+  }) => _write((data) {
+    final old = bottle(id);
+    final edited = BottleProfile.fromJson(
+      BottleProfile(
+        id: id ?? _id(),
+        name: name,
+        barcode: barcode,
+        maker: maker,
+        capacityMl: capacityMl,
+        favorite: favorite,
+        autoTune: autoTune,
+        rules: old?.rules ?? MeasurementRules.defaults,
+        changes: old?.changes ?? [],
+      ).toJson(),
+    );
+    if (barcode != null &&
+        data.bottles.any((item) => item.barcode == barcode && item.id != id)) {
+      throw ArgumentError('Duplicate barcode');
     }
+    return data.copyWith(
+      bottles: [
+        for (final item in data.bottles) item.id == id ? edited : item,
+        if (old == null) edited,
+      ],
+    );
+  });
+
+  Future<void> deleteBottle(String id) => _write(
+    (data) =>
+        data.copyWith(bottles: data.bottles.where((item) => item.id != id)),
+  );
+
+  Future<void> changeBottleRules(String id, {required bool undo}) =>
+      _write((data) {
+        final existing = bottle(id);
+        if (existing == null) return data;
+        final last = existing.changes.lastOrNull;
+        if (undo && last == null) return data;
+        final target = undo ? last!.before : MeasurementRules.defaults;
+        return data.copyWith(
+          bottles: [
+            for (final item in data.bottles)
+              item.id == id ? RuleTuner.change(item, target, now) : item,
+          ],
+        );
+      });
+
+  Future<void> start(
+    CaptureMode mode,
+    String? playerId, {
+    String? bottleId,
+    int? waterMl,
+  }) async {
+    if (!mode.isLive) throw ArgumentError('Legacy modes are read-only');
     if (session != null) return;
-    if (_sensor.isDemo && !preferences.demoEnabled) {
-      await setPreferences((p) => p.copyWith(demoEnabled: true));
+    if (unavailable(mode) case final issue?) throw CaptureException(issue);
+    if ((mode == CaptureMode.camera || mode == CaptureMode.hybrid) &&
+        !camera.isOpen) {
+      throw const CaptureException(CaptureIssue.noCamera);
     }
-    if (mode == CaptureMode.automatic && !status.connected) await connect();
-    session = PracticeSession(_id(), mode, player(playerId)?.id);
+    final selected = bottle(bottleId);
+    if (waterMl != null &&
+        (waterMl < 0 || waterMl > (selected?.capacityMl ?? 100000))) {
+      throw ArgumentError('Invalid water amount');
+    }
+    final rules = selected?.rules ?? MeasurementRules.defaults;
+    session = PracticeSession(
+      _id(),
+      mode,
+      player(playerId)?.id,
+      bottle: selected,
+      waterMl: waterMl,
+    );
+    _sessionTime = Stopwatch()..start();
+    _started = now;
+    _fusion = MeasurementFusion(mode, rules);
+    _vision = mode == CaptureMode.ble ? null : VisionTracker(rules);
+    _motion = mode == CaptureMode.camera ? null : MotionFlipDetector(rules);
+    _sensorTime = SensorTimeline();
+    _tick = Timer.periodic(const Duration(milliseconds: 100), (_) {
+      final ms = _sessionTime?.elapsedMilliseconds;
+      if (ms == null || _replacing) return;
+      _storeDecisions(_fusion!.expire(ms));
+      unawaited(_readCamera(ms));
+    });
     notifyListeners();
   }
 
   Future<PracticeSession?> finish() async {
-    final previous = session;
-    session = null;
-    notifyListeners();
+    final ended = session;
+    if (ended != null) {
+      _storeDecisions(
+        _fusion!.expire(_sessionTime!.elapsedMilliseconds, all: true),
+      );
+      _clearSession();
+      if (!_disposed) notifyListeners();
+    }
     await _writes;
-    return previous;
+    return ended;
   }
 
-  Future<void> simulate({ValueChanged<FlipRecord>? onCaptured}) async {
+  void _clearSession() {
+    session = null;
+    _tick?.cancel();
+    _tick = null;
+    _fusion = null;
+    _vision = null;
+    _motion = null;
+    _sessionTime = null;
+    _targets = const [];
+  }
+
+  Future<void> _readCamera(int ms) async {
+    final tracker = _vision;
+    final model = _inference;
+    if (tracker == null || model == null || _readingFrame) return;
+    try {
+      final frame = camera.frame(ms);
+      if (frame == null) return;
+      _readingFrame = true;
+      final detections = (await model.detect(frame))
+          .where((item) => item.valid)
+          .take(24)
+          .toList();
+      if (_disposed || _replacing || !identical(_vision, tracker)) return;
+      _targets = detections;
+      final reading = tracker.update(detections, ms);
+      if (reading != null) _feed(reading);
+      notifyListeners();
+    } catch (_) {
+      if (!_disposed && identical(_vision, tracker)) {
+        _onCameraFault(CaptureIssue.invalidData);
+      }
+    } finally {
+      _readingFrame = false;
+    }
+  }
+
+  void selectTarget(TrackedBottle target) => _vision?.select(target);
+
+  void _onMotion(MotionSample sample) {
+    if (!sample.valid) return;
+    _recentMotion.add(sample);
+    if (_recentMotion.length > 160) _recentMotion.removeFirst();
+    final detector = _motion;
+    if (_replacing || detector == null) return;
+    final ms = _sensorTime?.normalize(
+      sample.timestampMs,
+      _sessionTime!.elapsedMilliseconds,
+    );
+    if (ms == null) return;
+    final reading = detector.add(_calibration?.apply(sample) ?? sample, ms);
+    if (reading != null) _feed(reading);
+  }
+
+  void _feed(SourceReading reading) {
+    final fusion = _fusion;
+    if (fusion == null || _replacing) return;
+    _storeDecisions(fusion.add(reading, _sessionTime!.elapsedMilliseconds));
+  }
+
+  void _storeDecisions(Iterable<MeasurementDecision> decisions) {
     final active = session;
-    final sensor = _sensor;
-    if (active == null || sensor is! DemoSensor || !preferences.demoEnabled) {
-      throw StateError('No demo session');
-    }
-    final offline = active.mode == CaptureMode.offline;
-    final capture = sensor.simulate(
-      '${sensor.id}:${_id()}',
-      now,
-      offline: offline,
-    );
-    final record = _fromCapture(capture, active);
-    onCaptured?.call(record);
-    await _add(record, pending: offline);
-    if (offline) {
-      // Once saved, the demo queue lives in the app's local storage.
-      await _report(() async {
-        await sensor.acknowledge([capture.id]);
-        if (preferences.autoSync && status.connected) await sync(notify: false);
-      }());
+    final started = _started;
+    if (active == null || started == null || _replacing) return;
+    for (final decision in decisions) {
+      final first = decision.evidence.readings
+          .map((item) => item.startMs)
+          .reduce(min);
+      final record = FlipRecord(
+        id: _id(),
+        at: started.add(Duration(milliseconds: first)),
+        sessionId: active.id,
+        playerId: active.playerId,
+        mode: active.mode,
+        original: decision.outcome,
+        engineVersion: 'capture-1',
+        evidence: decision.evidence,
+        bottleId: active.bottle?.id,
+        bottleName: active.bottle?.name,
+        waterMl: active.waterMl,
+      );
+      unawaited(
+        _write(
+          (data) => data.copyWith(
+            records: [
+              ...data.records,
+              record.assign(player(record.playerId)?.id),
+            ],
+          ),
+          announce: true,
+        ).catchError((Object error) {
+          if (!_disposed) _events.add(AppEvent(error: error));
+        }),
+      );
     }
   }
 
-  FlipRecord _fromCapture(SensorCapture capture, PracticeSession active) {
-    final trace = capture.trace;
-    trace.validateMeasurements();
-    return FlipRecord(
-      id: capture.id,
-      at: capture.at,
-      sessionId: active.id,
-      playerId: active.playerId,
-      mode: active.mode,
-      original: _engine.judge(capture.trace),
-      engineVersion: _engine.version,
-      trace: trace,
-    );
+  void _onCameraFault(CaptureIssue issue) {
+    if (_vision != null) unawaited(finish());
+    if (!_disposed) _events.add(AppEvent(interruption: issue));
   }
 
-  Future<void> _add(FlipRecord record, {bool pending = false}) =>
-      _write((data) {
-        if (data.records.any((r) => r.id == record.id) ||
-            data.pending.any((r) => r.id == record.id)) {
-          return data;
+  int? _lastBattery;
+
+  void _onBle(BleStatus value) {
+    final battery = value.battery;
+    if (battery != null && battery <= 20 && (_lastBattery ?? 100) > 20) {
+      _notice(Notice.lowBattery);
+    }
+    _lastBattery = battery;
+    if (!value.ready) {
+      _calibration = null;
+      _recentMotion.clear();
+      if (_motion != null) {
+        unawaited(finish());
+        if (!_disposed) {
+          _events.add(
+            AppEvent(interruption: value.issue ?? CaptureIssue.disconnected),
+          );
         }
-        final normalized = record.assign(player(record.playerId)?.id);
-        return pending
-            ? data.copyWith(pending: [...data.pending, normalized])
-            : data.copyWith(records: [...data.records, normalized]);
-      }, announce: !pending);
+      }
+    }
+    if (value.issue == CaptureIssue.disconnected && preferences.autoReconnect) {
+      _reconnect?.cancel();
+      _reconnect = Timer(const Duration(seconds: 2), () async {
+        if (_disposed || !preferences.autoReconnect || status.connected) return;
+        try {
+          await ble.reconnect();
+        } catch (_) {
+          if (!_disposed) {
+            _events.add(
+              const AppEvent(interruption: CaptureIssue.disconnected),
+            );
+          }
+        }
+      });
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> disconnectBle() {
+    _reconnect?.cancel();
+    return ble.disconnect();
+  }
+
+  void calibrate() {
+    if (session != null || !status.ready) {
+      throw const CaptureException(CaptureIssue.profileMissing);
+    }
+    _calibration = MotionCalibration.from(
+      _recentMotion.toList().reversed.take(40),
+    );
+    notifyListeners();
+  }
 
   FlipRecord? record(String id) =>
       data.records.reversed.where((record) => record.id == id).firstOrNull ??
@@ -279,9 +493,19 @@ class FlipController extends ChangeNotifier {
         FlipRecord revise(FlipRecord record) => record.id == id
             ? record.correct(outcome, changedAt).assign(assigned)
             : record;
+        final next = data.records.map(revise).toList();
+        final target = next.where((record) => record.id == id).firstOrNull;
         return data.copyWith(
-          records: data.records.map(revise),
+          records: next,
           pending: data.pending.map(revise),
+          bottles: [
+            for (final bottle in data.bottles)
+              if (target?.bottleId == bottle.id &&
+                  target?.corrections.lastOrNull?.at == changedAt)
+                RuleTuner.update(bottle, next, changedAt)
+              else
+                bottle,
+          ],
         );
       }, announce: true);
 
@@ -303,110 +527,62 @@ class FlipController extends ChangeNotifier {
     (data) => data.copyWith(records: data.records.where((r) => r.id != id)),
   );
 
-  Future<void> connect() async {
-    if (_sensor.isDemo && !preferences.demoEnabled) {
-      throw StateError('Demo mode disabled');
-    }
-    _reconnect?.cancel();
-    await _sensor.connect();
-    if (preferences.autoSync) await sync();
-  }
+  Future<void> publishLegacyPending() => _write((data) {
+    if (data.pending.isEmpty) return data;
+    final ids = data.records.map((record) => record.id).toSet();
+    return data.copyWith(
+      records: [
+        ...data.records,
+        ...data.pending.where((record) => ids.add(record.id)),
+      ],
+      pending: [],
+    );
+  }, announce: true);
 
-  Future<void> disconnect() async {
-    _reconnect?.cancel();
-    await _sensor.disconnect();
-  }
-
-  Future<void> calibrate() => _sensor.calibrate();
-
-  void previewMotion() {
-    final sensor = _sensor;
-    if (sensor is DemoSensor) sensor.previewMotion();
-  }
-
-  void simulateDrop() {
-    final sensor = _sensor;
-    if (sensor is DemoSensor) sensor.simulateDrop();
-  }
-
-  void _onStatus(DeviceStatus next) {
-    final previous = _status;
-    _status = next;
-    if (next.battery != null &&
-        next.battery! <= 20 &&
-        (previous.battery ?? 100) > 20) {
-      _notice(Notice.lowBattery);
-    }
-    if (next.unexpected) {
-      _notice(Notice.disconnected);
-      if (preferences.autoReconnect) {
-        _reconnect?.cancel();
-        _reconnect = Timer(const Duration(seconds: 2), () {
-          if (preferences.autoReconnect) unawaited(_report(connect()));
-        });
-      }
-    }
-    notifyListeners();
-  }
-
-  Future<int> sync({bool notify = true}) async {
-    if (!_sensor.status.connected) throw StateError('Disconnected');
-    final offline = await _sensor.readOffline();
-    var count = 0;
-    await _write((data) {
-      final known = data.records.map((record) => record.id).toSet();
-      final uploaded = <FlipRecord>[
-        for (final record in data.pending)
-          if (known.add(record.id)) record,
-        for (final capture in offline)
-          if (known.add(capture.id))
-            _fromCapture(
-              capture,
-              PracticeSession(
-                '${_sensor.id}:offline',
-                CaptureMode.offline,
-                null,
-              ),
-            ),
-      ];
-      count = uploaded.length;
-      return uploaded.isEmpty && data.pending.isEmpty
-          ? data
-          : data.copyWith(records: [...data.records, ...uploaded], pending: []);
-    }, announce: true);
-    await _sensor.acknowledge(offline.map((capture) => capture.id));
-    if (notify && count > 0) _notice(Notice.synced);
-    return count;
-  }
+  Future<VideoEntry> finishVideo({
+    PracticeSession? related,
+    String? playerId,
+    String? bottleId,
+  }) => camera.endRecording(
+    id: _id(),
+    playerId: related?.playerId ?? playerId,
+    bottleId: related?.bottle?.id ?? bottleId,
+    sessionId: related?.id,
+  );
 
   Future<void> _replace(
     FlipData Function(FlipData) update,
     SnapshotWrite kind,
   ) async {
-    await _write(update, kind: kind);
-    session = null;
-    final sensor = _sensor;
-    if (sensor is DemoSensor) sensor.discardOffline();
-    if (!preferences.demoEnabled) await disconnect();
-    if (!_disposed) notifyListeners();
+    if (_replacing) throw StateError('Another restore is in progress');
+    _replacing = true;
+    try {
+      await _write(update, kind: kind);
+      _clearSession();
+      if (!_disposed) notifyListeners();
+    } finally {
+      _replacing = false;
+    }
   }
 
   Future<void> restore(FlipData data) =>
       _replace((_) => data, SnapshotWrite.restore);
-
   Future<void> undoRestore() =>
       _replace((_) => _store.loadPrevious(), SnapshotWrite.undoRestore);
-
   Future<void> erase() => _replace((_) => FlipData(), SnapshotWrite.erase);
 
   @override
   void dispose() {
     _disposed = true;
+    _clearSession();
     _reconnect?.cancel();
-    _statuses.cancel();
-    _captures.cancel();
-    _events.close();
-    _sensor.dispose();
+    unawaited(_bleStatus.cancel());
+    unawaited(_samples.cancel());
+    unawaited(_cameraFault.cancel());
+    unawaited(_events.close());
+    ble.dispose();
+    camera.dispose();
+    unawaited(_inference?.dispose());
     super.dispose();
   }
 }

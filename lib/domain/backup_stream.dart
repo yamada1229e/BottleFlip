@@ -15,7 +15,7 @@ abstract final class BackupStream {
   static Iterable<String> _writeData(FlipData data) => _object(
     {
       'format': 'bottleflip',
-      'version': FlipData.formatVersion,
+      'version': data.archiveVersion,
       'preferences': data.preferences.toJson(),
     },
     {
@@ -23,6 +23,11 @@ abstract final class BackupStream {
         data.players,
         (player) => [jsonEncode(player.toJson())],
       ),
+      if (data.bottles.isNotEmpty)
+        'bottles': _array(
+          data.bottles,
+          (bottle) => [jsonEncode(bottle.toJson())],
+        ),
       'records': _array(data.records, _record),
       'pending': _array(data.pending, _record),
     },
@@ -77,6 +82,7 @@ abstract final class BackupStream {
     final input = _BackupJsonInput(utf8.decoder.bind(bytes));
     try {
       final players = <String, Player>{};
+      final bottles = <String, BottleProfile>{};
       final records = <FlipRecord>[];
       final pending = <FlipRecord>[];
       final seen = <String>{};
@@ -94,7 +100,7 @@ abstract final class BackupStream {
               throw const FormatException('Unsupported backup format');
             }
           case 'version':
-            version = await input.value() == FlipData.formatVersion;
+            version = FlipData.supportsVersion(await input.value());
             if (!version) {
               throw const FormatException('Unsupported backup version');
             }
@@ -108,6 +114,16 @@ abstract final class BackupStream {
               final player = Player.fromJson(await input.value() as Json);
               _checkIdLength(player.id);
               players.putIfAbsent(player.id, () => player);
+            });
+          case 'bottles':
+            await input.array(() async {
+              final bottle = BottleProfile.fromJson(
+                await input.value() as Json,
+              );
+              if (bottles.containsKey(bottle.id)) {
+                throw const FormatException('Duplicate bottle');
+              }
+              bottles[bottle.id] = bottle;
             });
           case 'records':
             hasRecords = true;
@@ -148,6 +164,7 @@ abstract final class BackupStream {
 
       return FlipData(
         players: players.values,
+        bottles: bottles.values,
         records: normalize(records),
         pending: normalize(pending),
         preferences: preferences!,
@@ -199,6 +216,10 @@ abstract final class BackupStream {
         case 'mode':
         case 'original':
         case 'engineVersion':
+        case 'evidence':
+        case 'bottleId':
+        case 'bottleName':
+        case 'waterMl':
           fields[key] = await input.value();
         default:
           await input.value();

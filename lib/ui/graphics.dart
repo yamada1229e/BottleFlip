@@ -11,7 +11,7 @@ double bottleLandingAngle(Outcome outcome, double previous) =>
       Outcome.upright => 0,
       Outcome.cap => math.pi,
       Outcome.miss => math.pi / 2,
-      Outcome.excluded => previous,
+      Outcome.excluded || Outcome.review => previous,
     };
 
 class BottleFlight extends StatelessWidget {
@@ -32,7 +32,7 @@ class BottleFlight extends StatelessWidget {
     animation: progress,
     builder: (context, _) {
       final t = progress.value;
-      final toss = outcome != null && outcome != Outcome.excluded;
+      final toss = outcome?.isAttempt ?? false;
       final rotation = t == 1
           ? landing
           : toss

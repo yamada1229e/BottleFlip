@@ -63,7 +63,7 @@ class FlipStats {
   double get rate => attempts == 0 ? 0 : successes / attempts;
 
   void add(Outcome outcome) {
-    if (outcome == Outcome.excluded) return;
+    if (!outcome.isAttempt) return;
     attempts++;
     if (outcome == Outcome.upright) upright++;
     if (outcome == Outcome.cap) caps++;
@@ -175,11 +175,7 @@ List<TrendPoint> trend(
   DateTime now,
 ) {
   final byTime = ordered(
-    forPeriod(
-      records,
-      period,
-      now,
-    ).where((record) => record.outcome != Outcome.excluded),
+    forPeriod(records, period, now).where((record) => record.outcome.isAttempt),
   );
   final start = startOf(period, now);
   final end = endOf(period, now);

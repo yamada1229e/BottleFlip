@@ -4,6 +4,7 @@ import '../domain/analytics.dart';
 import '../domain/models.dart';
 import '../services/controller.dart';
 import 'design.dart';
+import 'feedback.dart';
 import 'graphics.dart';
 
 class HistoryPage extends StatefulWidget {
@@ -11,9 +12,11 @@ class HistoryPage extends StatefulWidget {
     super.key,
     required this.controller,
     required this.unassignedOnly,
+    this.relatedSession,
   });
   final FlipController controller;
   final bool unassignedOnly;
+  final String? relatedSession;
 
   @override
   State<HistoryPage> createState() => _HistoryPageState();
@@ -39,7 +42,14 @@ class _HistoryPageState extends State<HistoryPage> {
         ? PlayerChoice.all
         : player;
     final scoped = forPeriod(
-      filterPlayer(controller.data.records, selection),
+      filterPlayer(
+        controller.data.records.where(
+          (r) =>
+              widget.relatedSession == null ||
+              r.sessionId == widget.relatedSession,
+        ),
+        selection,
+      ),
       period,
       controller.now,
     );
@@ -207,7 +217,11 @@ class _HistoryRow extends StatelessWidget {
         ].join('  /  '),
         style: TextStyle(color: context.muted, height: 1.45),
       ),
-      trailing: const Icon(Icons.chevron_right_rounded),
+      trailing: IconButton(
+        icon: const Icon(Icons.help_outline),
+        tooltip: context.t('判定を確認', 'Review judgment'),
+        onPressed: () => showJudgmentFeedback(context, controller, record),
+      ),
       onTap: () => showDialog<void>(
         context: context,
         builder: (_) => _RecordDialog(controller, record),
@@ -266,6 +280,12 @@ class _RecordDialogState extends State<_RecordDialog> {
                   context.mode(record.mode, demo: trace?.isDemo ?? false),
                   style: TextStyle(color: context.muted),
                 ),
+                if (record.bottleName case final name?) Text(name),
+                if (record.waterMl case final water?)
+                  Text(context.t('水量 $water mL', 'Water $water mL')),
+                if (record.evidence case final evidence?)
+                  for (final reading in evidence.readings)
+                    Text(_readingLabel(context, reading)),
                 const SizedBox(height: 13),
                 Wrap(
                   spacing: 8,
@@ -419,4 +439,12 @@ class _RecordDialogState extends State<_RecordDialog> {
       ),
     );
   }
+}
+
+String _readingLabel(BuildContext context, SourceReading reading) {
+  final source = reading.source == MeasurementSource.camera
+      ? context.t('カメラ', 'Camera')
+      : 'BLE';
+  final percent = (reading.confidence * 100).toStringAsFixed(0);
+  return '$source · ${context.outcome(reading.outcome)} · $percent%';
 }

@@ -8,7 +8,7 @@ import 'backup_input.dart';
 import 'snapshot.dart';
 
 const _store = 'snapshots';
-const _databaseVersion = 2;
+const _databaseVersion = 3;
 const _snapshotKey = 'data';
 const _storedMarker = 'bottleflip-had-snapshot';
 const _timeout = Duration(seconds: 15);
@@ -17,7 +17,7 @@ enum _InvalidSnapshot { value }
 
 Future<web.IDBDatabase>? _database;
 
-Future<web.IDBDatabase> _connection() async {
+Future<web.IDBDatabase> openLocalDatabase() async {
   final opening = _database ??= _openDatabase();
   try {
     return await opening;
@@ -47,9 +47,12 @@ Future<web.IDBDatabase> _openDatabase() {
     } else {
       final database = request.result as web.IDBDatabase;
       // Upgrading in place leaves the exact snapshot and undo copy intact.
-      // Older tabs can no longer reopen the database at version 1.
+      // Earlier apps can no longer reopen this database for writing.
       if (!database.objectStoreNames.contains(_store)) {
         database.createObjectStore(_store);
+      }
+      if (!database.objectStoreNames.contains('recordings')) {
+        database.createObjectStore('recordings');
       }
     }
   }).toJS;
@@ -82,7 +85,7 @@ Future<web.IDBDatabase> _openDatabase() {
 
 Future<web.IDBTransaction> _transaction({required bool write}) async {
   for (var attempt = 0; ; attempt++) {
-    final database = await _connection();
+    final database = await openLocalDatabase();
     final opening = _database;
     try {
       return write

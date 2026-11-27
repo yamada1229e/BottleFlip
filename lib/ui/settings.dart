@@ -7,6 +7,8 @@ import '../services/controller.dart';
 import '../services/platform.dart' as platform;
 import 'backup_dialog.dart';
 import 'design.dart';
+import 'bottles.dart';
+import 'videos.dart';
 import 'device.dart';
 
 class SettingsPage extends StatelessWidget {
@@ -86,12 +88,32 @@ class SettingsPage extends StatelessWidget {
               leading: const Icon(Icons.bluetooth_rounded),
               title: Text(context.t('デバイス管理', 'Manage device')),
               subtitle: Text(
-                settings.demoEnabled
-                    ? context.t('デモモード', 'Demo mode')
-                    : context.t('実機未接続', 'Hardware disconnected'),
+                controller.status.connected
+                    ? context.t('接続中', 'Connected')
+                    : context.t('未接続', 'Disconnected'),
               ),
               trailing: const Icon(Icons.chevron_right_rounded),
               onTap: () => openDevice(context, controller),
+            ),
+            ListTile(
+              leading: const Icon(Icons.water_drop_outlined),
+              title: Text(context.t('ボトル管理', 'Bottle profiles')),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => BottlesPage(controller),
+                ),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.ondemand_video),
+              title: Text(context.t('動画ライブラリ', 'Video library')),
+              onTap: !controller.videos.supported
+                  ? null
+                  : () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => VideosPage(controller),
+                      ),
+                    ),
             ),
           ],
         ),
@@ -165,8 +187,8 @@ class SettingsPage extends StatelessWidget {
               title: Text(context.t('JSONバックアップを保存', 'Save JSON backup')),
               subtitle: Text(
                 context.t(
-                  'バックアップ形式 v${FlipData.formatVersion}',
-                  'Backup format v${FlipData.formatVersion}',
+                  '形式 v${controller.data.archiveVersion} · 動画は対象外',
+                  'Format v${controller.data.archiveVersion} · Videos excluded',
                 ),
               ),
               onTap: () async {
@@ -223,14 +245,16 @@ class SettingsPage extends StatelessWidget {
               leading: const Icon(Icons.delete_outline_rounded),
               textColor: Theme.of(context).colorScheme.error,
               iconColor: Theme.of(context).colorScheme.error,
-              title: Text(context.t('全データを削除', 'Delete all data')),
+              title: Text(
+                context.t('全計測データを削除', 'Delete all measurement data'),
+              ),
               onTap: () async {
                 final accepted = await confirm(
                   context,
-                  context.t('全データを削除', 'Delete all data'),
+                  context.t('全計測データを削除', 'Delete all measurement data'),
                   context.t(
-                    'この端末の記録、同期待ちデータ、ユーザー、設定、復元前の保管データを削除します。',
-                    'Remove records, pending sync data, players, settings and the rollback copy from this device.',
+                    '記録、同期待ちデータ、ユーザー、設定、ボトル、復元前データを削除します。動画はライブラリから個別に削除できます。',
+                    'Remove records, pending data, players, settings, bottles and the rollback copy. Videos can be deleted from the library.',
                   ),
                 );
                 if (accepted && context.mounted) {
@@ -246,7 +270,7 @@ class SettingsPage extends StatelessWidget {
           children: [
             ListTile(
               leading: const Icon(Icons.info_outline_rounded),
-              title: const Text('BottleFlip 0.1.1'),
+              title: const Text('BottleFlip 0.2.0'),
               subtitle: Text(
                 context.t(
                   'アカウント不要 · データは端末に保存',

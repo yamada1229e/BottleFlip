@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 
-import '../domain/models.dart';
+import 'package:bottleflip/domain/models.dart';
 
 class DeviceStatus {
   const DeviceStatus({

@@ -60,6 +60,7 @@ class _JudgmentFeedbackState extends State<_JudgmentFeedback> {
             'originalOutcome': record.original.name,
             'confirmedOutcome': result.name,
             'sensorData': trace,
+            'evidence': record.evidence?.toJson(),
           }),
           'bottleflip-feedback.json',
         );

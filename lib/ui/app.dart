@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../domain/models.dart';
 import '../services/controller.dart';
 import 'achievements.dart';
+import 'capture_labels.dart';
 import 'design.dart';
 import 'device.dart';
 import 'graphics.dart';
@@ -66,6 +67,10 @@ class _ShellState extends State<_Shell> {
 
   void _showEvent(AppEvent event) {
     if (!mounted) return;
+    if (event.interruption case final issue?) {
+      message(context, captureMessage(context, issue));
+      return;
+    }
     if (event.error != null) {
       message(
         context,
@@ -263,9 +268,9 @@ class _TopBar extends StatelessWidget {
                     ),
                   ),
                 ),
-                if (connected && controller.isDemoDevice) ...[
+                if (connected) ...[
                   const StatusPill(
-                    'DEMO',
+                    'BLE',
                     color: uprightColor,
                     icon: Icons.bluetooth_connected_rounded,
                   ),
