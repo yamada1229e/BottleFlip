@@ -170,6 +170,18 @@ async function run() {
     await click('カメラを閉じる');
     await waitUntil(()=>evaluate("!streamStats.some(x=>x.deref()?.getTracks().some(t=>t.readyState==='live'))"),'tracks released');
     await dwell('stopped');
+    if (process.env.BOTTLEFLIP_PROFILE_RETURN_HOME === '1') {
+      await click('戻る');
+      await waitUntil(async () => {
+        const tree = await send('Accessibility.getFullAXTree');
+        return tree.nodes.some(node => !node.ignored &&
+          String(node.name?.value || '').includes('計測と録画'));
+      }, 'Return to home after capture');
+      await pause(30000);
+      await sample('returned-home-30s');
+      await pause(90000);
+      await sample('returned-home-120s');
+    }
     const external=page.outbound.filter(u=>/^https?:/.test(u)&&!u.startsWith(origin+'/'));
     console.log(JSON.stringify({externalPageRequests:external.length}));
   } finally {
