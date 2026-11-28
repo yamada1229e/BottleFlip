@@ -360,12 +360,29 @@ class _ScanPage extends StatefulWidget {
   State<_ScanPage> createState() => _ScanPageState();
 }
 
-class _ScanPageState extends State<_ScanPage> {
+class _ScanPageState extends State<_ScanPage> with WidgetsBindingObserver {
   final _camera = createCamera();
   bool _busy = false;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _camera.suspend().then((_) {
+        if (mounted) setState(() {});
+      });
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _camera.dispose();
     super.dispose();
   }
@@ -407,7 +424,7 @@ class _ScanPageState extends State<_ScanPage> {
           AspectRatio(
             aspectRatio: 16 / 9,
             child: HtmlElementView.fromTagName(
-              tagName: 'video',
+              tagName: 'div',
               onElementCreated: _camera.attachPreview,
             ),
           ),

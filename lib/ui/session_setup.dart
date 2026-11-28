@@ -146,6 +146,7 @@ class _SessionEditorState extends State<_SessionEditor> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 DropdownButtonFormField<SessionKind>(
+                  isExpanded: true,
                   initialValue: _kind,
                   decoration: InputDecoration(
                     labelText: context.t('種目', 'Session type'),
@@ -161,6 +162,7 @@ class _SessionEditorState extends State<_SessionEditor> {
                 ),
                 if (match) ...[
                   DropdownButtonFormField<MatchRule>(
+                    isExpanded: true,
                     initialValue: _rule,
                     decoration: InputDecoration(
                       labelText: context.t('対戦ルール', 'Match rule'),
@@ -333,6 +335,7 @@ class _MemberEditorState extends State<_MemberEditor> {
           mainAxisSize: MainAxisSize.min,
           children: [
             DropdownButtonFormField<Player>(
+              isExpanded: true,
               decoration: InputDecoration(
                 labelText: context.t('参加者', 'Participant'),
               ),

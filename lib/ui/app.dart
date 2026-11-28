@@ -15,39 +15,82 @@ import 'home.dart';
 import 'settings.dart';
 import 'statistics.dart';
 
-class BottleFlipApp extends StatelessWidget {
+class BottleFlipApp extends StatefulWidget {
   const BottleFlipApp(this.controller, {super.key});
   final FlipController controller;
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: controller,
-    builder: (context, _) => MaterialApp(
+  State<BottleFlipApp> createState() => _BottleFlipAppState();
+}
+
+class _BottleFlipAppState extends State<BottleFlipApp> {
+  late final _lightTheme = bottleTheme(Brightness.light);
+  late final _darkTheme = bottleTheme(Brightness.dark);
+  late Object _lastState;
+
+  Object get _shellState {
+    final c = widget.controller;
+    return (c.data, c.session, c.currentMode, c.status.name,
+      c.status.connected, c.status.battery, c.canUndoRestore);
+  }
+
+  void _sync() {
+    final state = _shellState;
+    if (state != _lastState) setState(() => _lastState = state);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _lastState = _shellState;
+    widget.controller.addListener(_sync);
+  }
+
+  @override
+  void didUpdateWidget(BottleFlipApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller == widget.controller) return;
+    oldWidget.controller.removeListener(_sync);
+    _lastState = _shellState;
+    widget.controller.addListener(_sync);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_sync);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = widget.controller;
+    return MaterialApp(
       title: 'BottleFlip',
       debugShowCheckedModeBanner: false,
       supportedLocales: const [Locale('ja'), Locale('en')],
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       locale: Locale(controller.preferences.language),
-      darkTheme: bottleTheme(Brightness.dark),
-      theme: bottleTheme(Brightness.light),
+      darkTheme: _darkTheme,
+      theme: _lightTheme,
       themeMode: controller.preferences.dark ? ThemeMode.dark : ThemeMode.light,
-      home: _Shell(controller),
-    ),
-  );
+      home: _Shell(controller, key: ObjectKey(controller)),
+    );
+  }
 }
 
 class _Shell extends StatefulWidget {
-  const _Shell(this.controller);
+  const _Shell(this.controller, {super.key});
   final FlipController controller;
 
   @override
   State<_Shell> createState() => _ShellState();
 }
 
-class _ShellState extends State<_Shell> {
+class _ShellState extends State<_Shell> with WidgetsBindingObserver {
   final _pages = PageStorageBucket();
   late final StreamSubscription<AppEvent> _events;
-  late final Timer _clock;
+  Timer? _clock;
+  late DateTime _displayDay;
   late final StreamSubscription<void> _pwa;
   bool _updateShown = false;
   int _badgeCount = 0;
@@ -58,6 +101,8 @@ class _ShellState extends State<_Shell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _displayDay = DateUtils.dateOnly(widget.controller.now);
     _events = widget.controller.events.listen(_showEvent);
     platform.enableSound(widget.controller.preferences.sounds.isNotEmpty);
     platform.setAppBadge(0);
@@ -66,16 +111,39 @@ class _ShellState extends State<_Shell> {
       _showUpdate();
       if (mounted) unawaited(widget.controller.checkPracticeReminders());
     });
-    _clock = Timer.periodic(const Duration(seconds: 30), (_) {
-      setState(() {});
-      unawaited(widget.controller.checkPracticeReminders());
-    });
+    _startClock();
+  }
+
+  void _checkTime() {
+    final day = DateUtils.dateOnly(widget.controller.now);
+    final hasSchedule = widget.controller.data.journal.schedules.isNotEmpty;
+    if (day != _displayDay || _tab == 0 && hasSchedule) {
+      setState(() => _displayDay = day);
+    }
+    if (hasSchedule) unawaited(widget.controller.checkPracticeReminders());
+  }
+
+  void _startClock() {
+    _clock ??= Timer.periodic(const Duration(seconds: 30), (_) => _checkTime());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _startClock();
+      _checkTime();
+    } else if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _clock?.cancel();
+      _clock = null;
+    }
   }
 
   @override
   void dispose() {
     _events.cancel();
-    _clock.cancel();
+    _clock?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     _pwa.cancel();
     super.dispose();
   }

@@ -92,6 +92,7 @@ class _RankingPageState extends State<RankingPage> {
             ),
             const SizedBox(height: 10),
             DropdownButtonFormField<RankingMetric>(
+              isExpanded: true,
               initialValue: _metric,
               decoration: InputDecoration(labelText: context.t('指標', 'Metric')),
               items: [

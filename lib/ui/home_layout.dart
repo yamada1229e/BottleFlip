@@ -77,10 +77,7 @@ class _LayoutEditorState extends State<_LayoutEditor> {
         itemCount: order.length,
         itemBuilder: (context, index) {
           final item = order[index];
-          return ListTile(
-            key: ValueKey(item),
-            contentPadding: EdgeInsets.zero,
-            leading: Checkbox(
+          final toggle = Checkbox(
               value: !hidden.contains(item),
               semanticLabel: homeCardLabel(context, item),
               onChanged: _working
@@ -89,10 +86,8 @@ class _LayoutEditorState extends State<_LayoutEditor> {
                       selected == true ? hidden.remove(item) : hidden.add(item);
                       _reset = false;
                     }),
-            ),
-            title: Text(homeCardLabel(context, item)),
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
+            );
+          final controls = Wrap(
               children: [
                 IconButton(
                   onPressed: index == 0 || _working
@@ -117,7 +112,25 @@ class _LayoutEditorState extends State<_LayoutEditor> {
                     ),
                   ),
               ],
-            ),
+            );
+          return LayoutBuilder(
+            key: ValueKey(item),
+            builder: (context, constraints) {
+              if (constraints.maxWidth < MediaQuery.textScalerOf(context).scale(300)) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Row(children: [toggle, Expanded(child: Text(homeCardLabel(context, item)))]),
+                    controls,
+                    const Divider(height: 1),
+                  ],
+                );
+              }
+              return ListTile(
+                contentPadding: EdgeInsets.zero, leading: toggle,
+                title: Text(homeCardLabel(context, item)), trailing: controls,
+              );
+            },
           );
         },
       ),

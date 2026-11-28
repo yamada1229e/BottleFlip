@@ -32,6 +32,32 @@ class _AchievementsPageState extends State<AchievementsPage> {
     final unlocked = badges.where((badge) => badge.unlocked).length;
     return PageBody(
       storageKey: 'achievements',
+      slivers: [
+        SliverLayoutBuilder(
+          builder: (context, constraints) {
+            final width = constraints.crossAxisExtent;
+            final minimum = MediaQuery.textScalerOf(context).scale(152);
+            final columns = ((width + 10) / (minimum + 10)).floor().clamp(1, 4);
+            final cellWidth = (width - (columns - 1) * 10) / columns;
+            final visible = badges.where(
+              (item) => category == null || item.badge.category == category,
+            ).toList(growable: false);
+            return SliverList.builder(
+              itemCount: (visible.length / columns).ceil(),
+              itemBuilder: (_, row) => Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Wrap(
+                  spacing: 10,
+                  children: [
+                    for (final badge in visible.skip(row * columns).take(columns))
+                      SizedBox(width: cellWidth, child: _BadgeCard(badge)),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ],
       children: [
         PageHeading(
           context.t('実績', 'Achievements'),
@@ -67,6 +93,7 @@ class _AchievementsPageState extends State<AchievementsPage> {
             ),
           ),
         DropdownButtonFormField<BadgeCategory>(
+          isExpanded: true,
           decoration: InputDecoration(
             labelText: context.t('カテゴリー', 'Category'),
           ),
@@ -82,26 +109,6 @@ class _AchievementsPageState extends State<AchievementsPage> {
           onChanged: (value) => setState(() => category = value),
         ),
         const SizedBox(height: 18),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final columns = constraints.maxWidth >= 900
-                ? 4
-                : constraints.maxWidth >= 590
-                ? 3
-                : 2;
-            final width = (constraints.maxWidth - (columns - 1) * 10) / columns;
-            return Wrap(
-              spacing: 10,
-              runSpacing: 10,
-              children: [
-                for (final badge in badges.where(
-                  (item) => category == null || item.badge.category == category,
-                ))
-                  SizedBox(width: width, child: _BadgeCard(badge)),
-              ],
-            );
-          },
-        ),
       ],
     );
   }

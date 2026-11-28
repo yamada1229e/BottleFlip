@@ -1,10 +1,14 @@
+import 'dart:async';
 import 'dart:js_interop';
+
+import 'package:web/web.dart' as web;
 
 import 'package:bottleflip/services/capture_ports.dart';
 import 'package:bottleflip/services/camera_web.dart';
 import 'package:bottleflip/services/video_web.dart';
 
 import 'indexeddb_browser.dart' show check;
+import 'recording_draft_browser.dart';
 
 @JS('denyTestCamera')
 external void _denyCamera(bool denied);
@@ -12,15 +16,83 @@ external void _denyCamera(bool denied);
 @JS('blockTestVideoStorage')
 external void _blockVideoStorage(bool blocked);
 
+@JS('blockTestPartStorage')
+external void _blockPartStorage(bool blocked);
+
+@JS('holdTestCamera')
+external void _holdCamera();
+
+@JS('testCameraWaiting')
+external bool _cameraWaiting();
+
+@JS('releaseTestCamera')
+external void _releaseCamera();
+
+@JS('testLateCameraReleased')
+external bool _lateCameraReleased();
+
+Future<void> _waitFor(bool Function() value, String failure) async {
+  final timer = Stopwatch()..start();
+  while (!value() && timer.elapsed < const Duration(seconds: 4)) {
+    await Future<void>.delayed(const Duration(milliseconds: 25));
+  }
+  check(value(), failure);
+}
+
 @JS('audioRequests')
 external int get _audioRequests;
 
-Future<void> verifyBrowserCapture() async {
+@JS('disconnectFixtureCamera')
+external void _disconnectCamera();
+
+@JS('fixtureMicrophoneReleased')
+external bool _microphoneReleased();
+
+extension type _FrameMetadata(JSObject _) implements JSObject {
+  external double get mediaTime;
+}
+
+Future<String> _inspectMovie(MediaLink link, VideoEntry entry) async {
+  final element = web.HTMLVideoElement()
+    ..muted = true
+    ..src = link.url;
+  try {
+    await element.play().toDart.timeout(const Duration(seconds: 5));
+    check(
+      element.videoWidth == entry.width && element.videoHeight == entry.height,
+      'Decoded dimensions differ from camera metadata',
+    );
+    final ticks = <double>[];
+    final done = Completer<void>();
+    late JSFunction next;
+    next = ((double _, _FrameMetadata frame) {
+      ticks.add(frame.mediaTime);
+      if (ticks.length >= 6) {
+        done.complete();
+      } else {
+        element.requestVideoFrameCallback(next);
+      }
+    }).toJS;
+    element.requestVideoFrameCallback(next);
+    await done.future.timeout(const Duration(seconds: 4));
+    final fps = (ticks.length - 1) / (ticks.last - ticks.first);
+    check(fps.isFinite && fps > 0, 'No advancing video timestamps');
+    return '${element.videoWidth}x${element.videoHeight} ${fps.toStringAsFixed(1)} presented fps ${entry.mime}';
+  } finally {
+    element.pause();
+    element.removeAttribute('src');
+    element.load();
+    link.release();
+  }
+}
+
+Future<String> verifyBrowserCapture() async {
   final camera = createCamera();
   final library = createVideoLibrary();
   check(camera.unavailable == null, 'Camera unavailable even in fixture');
   var step = 'denied camera';
   try {
+    await verifyDraftRecovery();
     _denyCamera(true);
     try {
       await camera.open(const CameraOptions());
@@ -34,6 +106,28 @@ Future<void> verifyBrowserCapture() async {
     } finally {
       _denyCamera(false);
     }
+    step = 'suspending a pending camera request';
+    _holdCamera();
+    final request = camera
+        .open(const CameraOptions())
+        .then<Object?>((_) => null, onError: (Object error) => error);
+    await _waitFor(
+      () => _cameraWaiting(),
+      'Permission request was not captured by fixture',
+    );
+    await camera.suspend();
+    final error = await request.timeout(const Duration(seconds: 2));
+    check(
+      error is CaptureException && error.issue == CaptureIssue.disconnected,
+      'Suspending did not cancel the pending request',
+    );
+    _releaseCamera();
+    await _waitFor(
+      () => _lateCameraReleased(),
+      'Late permission response left a camera track open',
+    );
+    check(!camera.isOpen, 'A late response reopened the camera');
+
     step = 'opening fake camera';
     await camera.open(const CameraOptions());
     check(camera.isOpen, 'Fake browser camera did not open');
@@ -77,7 +171,7 @@ Future<void> verifyBrowserCapture() async {
     );
     final media = await library.play(video.id);
     check(media.url.startsWith('blob:'), 'Playback escaped local storage');
-    media.release();
+    final format = await _inspectMovie(media, video);
     await library.favorite(video.id, true);
     check((await library.list()).single.favorite, 'Favorite not persisted');
     step = 'exporting a separate clip';
@@ -92,6 +186,7 @@ Future<void> verifyBrowserCapture() async {
     check((await library.list()).isEmpty, 'Video deletion failed');
     step = 'recording burned overlays';
     check(camera.supportsOverlay, 'Chrome did not offer recording overlays');
+    _blockPartStorage(true);
     await camera.beginRecording(
       microphone: false,
       mime: camera.videoTypes.first,
@@ -100,8 +195,15 @@ Future<void> verifyBrowserCapture() async {
         boxes: [(x: .2, y: .2, width: .25, height: .4)],
       ),
     );
-    await Future<void>.delayed(const Duration(milliseconds: 1100));
-    step = 'saving a recording after a rejected storage write';
+    try {
+      await _waitFor(
+        () => camera.hasPendingVideo,
+        'Chunk quota failure did not stop recording',
+      );
+    } finally {
+      _blockPartStorage(false);
+    }
+    step = 'saving a recording after rejected chunk and final storage writes';
     _blockVideoStorage(true);
     try {
       await camera.endRecording(id: 'fixture-overlay');
@@ -115,6 +217,11 @@ Future<void> verifyBrowserCapture() async {
     } finally {
       _blockVideoStorage(false);
     }
+    await camera.suspend();
+    check(
+      !camera.isOpen && camera.hasPendingVideo,
+      'Suspension lost the stopped recording',
+    );
     final burned = await camera.endRecording(id: 'fixture-overlay');
     check(
       burned.size > 0 &&
@@ -122,9 +229,37 @@ Future<void> verifyBrowserCapture() async {
           burned.height == video.height,
       'Composited recording changed the reported dimensions or was empty',
     );
+    await _inspectMovie(await library.play(burned.id), burned);
     await library.delete(burned.id);
+
+    step = 'camera disconnect during microphone-enabled recording';
+    await camera.open(const CameraOptions());
+    await camera.beginRecording(
+      microphone: true,
+      mime: camera.videoTypes.first,
+    );
+    check(_audioRequests == 1, 'Expected one explicit microphone request');
+    await Future<void>.delayed(const Duration(milliseconds: 1250));
+    _disconnectCamera();
+    await _waitFor(
+      () => camera.hasPendingVideo,
+      'Disconnection did not finalize the draft',
+    );
+    check(
+      !camera.isOpen && _microphoneReleased(),
+      'Track survived disconnection',
+    );
+    final disconnected = await camera.endRecording(id: 'fixture-disconnected');
+    check(
+      disconnected.hasAudio == true && disconnected.size > 0,
+      'Did not preserve the stopped recording',
+    );
+    await _inspectMovie(await library.play(disconnected.id), disconnected);
+    await library.delete(disconnected.id);
+
     await camera.close();
     check(!camera.isOpen, 'Camera did not close');
+    return format;
   } catch (error, stack) {
     Error.throwWithStackTrace(StateError('$step failed ($error)'), stack);
   } finally {

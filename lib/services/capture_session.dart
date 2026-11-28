@@ -19,7 +19,23 @@ extension CaptureSessions on FlipController {
     }
   }
 
-  Future<void> _prepareModel() async {
+  Future<void> _prepareModel() {
+    if (_modelReady) return Future.value();
+    final epoch = _modelEpoch;
+    return _preparingModel ??= _loadModel(epoch).whenComplete(() {
+      if (epoch == _modelEpoch) _preparingModel = null;
+    });
+  }
+
+  void releaseCameraInference() {
+    _modelEpoch++;
+    _preparingModel = null;
+    _modelLoading = _modelReady = false;
+    final model = _inference;
+    if (model is SessionInference) (model as SessionInference).releaseSession();
+  }
+
+  Future<void> _loadModel(int epoch) async {
     final model = _inference;
     if (model == null) {
       throw const CaptureException(CaptureIssue.profileMissing);
@@ -31,12 +47,14 @@ extension CaptureSessions on FlipController {
       if (model is PreparableInference) {
         await (model as PreparableInference).prepare();
       }
-      if (_disposed) throw const CaptureException(CaptureIssue.disconnected);
+      if (_disposed || epoch != _modelEpoch) {
+        throw const CaptureException(CaptureIssue.disconnected);
+      }
       _modelReady = true;
     } catch (_) {
       throw const CaptureException(CaptureIssue.modelFailed);
     } finally {
-      _modelLoading = false;
+      if (epoch == _modelEpoch) _modelLoading = false;
       _changed();
     }
   }
@@ -158,6 +176,7 @@ extension CaptureSessions on FlipController {
       _changed();
       return log;
     } catch (_) {
+      releaseCameraInference();
       if (!wasOpen && camera.isOpen && !camera.recording) await camera.close();
       rethrow;
     } finally {
@@ -370,6 +389,7 @@ extension CaptureSessions on FlipController {
   }
 
   void _clearSession() {
+    releaseCameraInference();
     _tick?.cancel();
     _tick = null;
     _setMode(null);
@@ -385,7 +405,16 @@ extension CaptureSessions on FlipController {
     final model = _inference;
     if (tracker == null || model == null || _readingFrame) return;
     try {
-      final frame = camera.frame(ms);
+      final source = camera;
+      final target = tracker.target;
+      final frame = source is RegionCamera && target != null
+          ? (source as RegionCamera).frameNear(ms, (
+              x: target.x,
+              y: target.y,
+              width: target.width,
+              height: target.height,
+            ))
+          : source.frame(ms);
       if (frame == null) return;
       final previous = _lastFrameAt;
       _lastFrameAt = ms;
@@ -407,7 +436,7 @@ extension CaptureSessions on FlipController {
       if (!_disposed) previewFrames.value++;
     } catch (_) {
       if (!_disposed && identical(_vision, tracker)) {
-        _modelReady = false;
+        releaseCameraInference();
         _onCameraFault(CaptureIssue.modelFailed);
       }
     } finally {
@@ -485,7 +514,7 @@ extension CaptureSessions on FlipController {
             : progress.turnElapsed(min(ms, end)),
         mode: mode,
         original: decision.outcome,
-        engineVersion: 'capture-2',
+        engineVersion: 'capture-3',
         evidence: decision.evidence,
         bottleId: active.bottle?.id,
         bottleName: active.bottle?.name,

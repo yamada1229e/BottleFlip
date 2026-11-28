@@ -8,7 +8,7 @@ import 'backup_input.dart';
 import 'snapshot.dart';
 
 const _store = 'snapshots';
-const _databaseVersion = 4;
+const _databaseVersion = 5;
 const _snapshotKey = 'data';
 const _storedMarker = 'bottleflip-had-snapshot';
 const _timeout = Duration(seconds: 15);
@@ -51,8 +51,16 @@ Future<web.IDBDatabase> _openDatabase() {
       if (!database.objectStoreNames.contains(_store)) {
         database.createObjectStore(_store);
       }
-      if (!database.objectStoreNames.contains('recordings')) {
-        database.createObjectStore('recordings');
+      final recordings = database.objectStoreNames.contains('recordings')
+          ? request.transaction!.objectStore('recordings')
+          : database.createObjectStore('recordings');
+      if (!recordings.indexNames.contains('metadata')) {
+        recordings.createIndex('metadata', 'info'.toJS);
+      }
+      for (final name in ['recordingParts', 'recordingDrafts']) {
+        if (!database.objectStoreNames.contains(name)) {
+          database.createObjectStore(name);
+        }
       }
     }
   }).toJS;

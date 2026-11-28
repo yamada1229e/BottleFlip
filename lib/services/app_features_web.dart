@@ -15,6 +15,9 @@ extension type _PwaState(JSObject _) implements JSObject {
   external bool get installable;
   external bool get offlineReady;
   external bool get updateReady;
+  external bool get offlineIssue;
+  external bool get extrasReady;
+  external bool get preparing;
 }
 
 @JS('bottleFlipInstall')
@@ -22,6 +25,13 @@ external JSPromise<JSBoolean> _install();
 
 @JS('bottleFlipCheckUpdate')
 external JSPromise<JSAny?> _checkUpdate(bool force);
+
+@JS('bottleFlipPrepareOffline')
+external JSPromise<JSAny?> _prepareOffline();
+
+Future<void> prepareOffline() async {
+  await _prepareOffline().toDart;
+}
 
 @JS('bottleFlipBadge')
 external void setAppBadge(int count);
@@ -40,6 +50,9 @@ PwaInfo pwaInfo() {
     installable: state.installable,
     offlineReady: state.offlineReady,
     updateReady: state.updateReady,
+    offlineIssue: state.offlineIssue,
+    extrasReady: state.extrasReady,
+    preparing: state.preparing,
   );
 }
 

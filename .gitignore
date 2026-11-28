@@ -68,6 +68,9 @@ bottleflip-video-*.mov
 bottleflip.json
 bottleflip.json.*
 /data.json
+# Local-only camera evaluation, screen captures and private measurements
+/local-evaluation/
+/local-profiles/
 
 # Signing keys and local credentials
 *.p8

@@ -51,6 +51,11 @@ abstract interface class PreparableInference {
   Future<void> prepare();
 }
 
+/// Releases a reusable browser execution context when capture finishes.
+abstract interface class SessionInference {
+  void releaseSession();
+}
+
 class VisionTracker {
   VisionTracker(this.rules) : _visual = _VisualFlight(rules);
   final MeasurementRules rules;

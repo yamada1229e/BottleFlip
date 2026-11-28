@@ -48,12 +48,17 @@ class _HomePageState extends State<HomePage> {
     final records = data.records.where(
       (record) => player == null || record.playerId == player,
     );
-    final today = goalStatus(data, player, GoalPeriod.daily, controller.now);
-    final current = FlipStats.from(records);
-    final badges = profileAchievements(data, player: player);
-    final latest = badges.where((badge) => badge.unlocked).toList()
+    late final today = goalStatus(
+      data,
+      player,
+      GoalPeriod.daily,
+      controller.now,
+    );
+    late final current = FlipStats.from(records);
+    late final badges = profileAchievements(data, player: player);
+    late final latest = badges.where((badge) => badge.unlocked).toList()
       ..sort((a, b) => b.unlockedAt!.compareTo(a.unlockedAt!));
-    final target = nextBadge(badges);
+    late final target = nextBadge(badges);
     final layout = data.journal.layoutFor(player);
     final cards = layout.order
         .where((item) => !layout.hidden.contains(item))
@@ -231,6 +236,48 @@ class _HomePageState extends State<HomePage> {
 
     return PageBody(
       storageKey: 'home',
+      slivers: [
+        SliverLayoutBuilder(
+          builder: (context, constraints) {
+            final columns = constraints.crossAxisExtent >= 720 ? 2 : 1;
+            final cardWidth =
+                (constraints.crossAxisExtent - 12 * (columns - 1)) / columns;
+            final rows = (cards.length / columns).ceil();
+            return SliverList.builder(
+              itemCount: rows + 1,
+              itemBuilder: (context, row) {
+                if (row == rows) {
+                  return _OverviewCard(
+                    controller: controller,
+                    unassigned: records
+                        .where(
+                          (record) =>
+                              record.playerId == null &&
+                              record.competitorId == null,
+                        )
+                        .length,
+                    badge: latest.firstOrNull,
+                    onUnassigned: widget.onUnassigned,
+                    onAchievements: widget.onAchievements,
+                    onDevice: widget.onDevice,
+                  );
+                }
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Wrap(
+                    spacing: 12,
+                    children: [
+                      for (final item
+                          in cards.skip(row * columns).take(columns))
+                        SizedBox(width: cardWidth, child: card(item)),
+                    ],
+                  ),
+                );
+              },
+            );
+          },
+        ),
+      ],
       children: [
         Surface(
           child: ListTile(
@@ -250,6 +297,7 @@ class _HomePageState extends State<HomePage> {
             onTap: () => openCapture(context, controller),
           ),
         ),
+        const SizedBox(height: 12),
         Wrap(
           spacing: 8,
           runSpacing: 6,
@@ -276,39 +324,14 @@ class _HomePageState extends State<HomePage> {
             ),
           ],
         ),
+        const SizedBox(height: 18),
         PlayerFilter(
           players: controller.players,
           value: player ?? PlayerChoice.all,
           onChanged: (value) =>
               setState(() => _player = value is String ? value : null),
         ),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final columns = constraints.maxWidth >= 720 ? 2 : 1;
-            final width = (constraints.maxWidth - 12 * (columns - 1)) / columns;
-            return Wrap(
-              spacing: 12,
-              runSpacing: 12,
-              children: [
-                for (final item in cards)
-                  SizedBox(width: width, child: card(item)),
-              ],
-            );
-          },
-        ),
-        _OverviewCard(
-          controller: controller,
-          unassigned: records
-              .where(
-                (record) =>
-                    record.playerId == null && record.competitorId == null,
-              )
-              .length,
-          badge: latest.firstOrNull,
-          onUnassigned: widget.onUnassigned,
-          onAchievements: widget.onAchievements,
-          onDevice: widget.onDevice,
-        ),
+        const SizedBox(height: 12),
       ],
     );
   }
@@ -475,7 +498,8 @@ class _ActivityCard extends StatelessWidget {
                 _Count(context.outcome(Outcome.cap), today.caps, capColor),
               ],
             );
-            if (constraints.maxWidth < 232) {
+            if (constraints.maxWidth <
+                MediaQuery.textScalerOf(context).scale(280)) {
               return Column(
                 children: [
                   ActivityRings(today, targets: targets),

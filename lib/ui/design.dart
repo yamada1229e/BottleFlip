@@ -239,22 +239,36 @@ ThemeData bottleTheme(Brightness brightness) {
 }
 
 class PageBody extends StatelessWidget {
-  const PageBody({super.key, required this.children, required this.storageKey});
-  final List<Widget> children;
+  const PageBody({
+    super.key,
+    required this.children,
+    required this.storageKey,
+    this.slivers = const [],
+  });
+  final List<Widget> children, slivers;
   final String storageKey;
 
   @override
-  Widget build(BuildContext context) => SingleChildScrollView(
-    key: PageStorageKey(storageKey),
-    padding: const EdgeInsets.fromLTRB(18, 23, 18, 32),
-    child: Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 1100),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: children,
-        ),
-      ),
+  Widget build(BuildContext context) => SafeArea(
+    top: false,
+    child: LayoutBuilder(
+      builder: (context, bounds) {
+        final gutter = math.max(
+          bounds.maxWidth < 360 ? 12.0 : 18.0,
+          (bounds.maxWidth - 1100) / 2,
+        );
+        return CustomScrollView(
+          key: PageStorageKey(storageKey),
+          slivers: [
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(gutter, 23, gutter, 32),
+              sliver: SliverMainAxisGroup(
+                slivers: [SliverList.list(children: children), ...slivers],
+              ),
+            ),
+          ],
+        );
+      },
     ),
   );
 }

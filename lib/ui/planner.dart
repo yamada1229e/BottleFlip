@@ -154,9 +154,9 @@ class _PlannerPageState extends State<PlannerPage> {
                     shrinkWrap: true,
                     physics: const NeverScrollableScrollPhysics(),
                     gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
+                        SliverGridDelegateWithFixedCrossAxisCount(
                           crossAxisCount: 7,
-                          childAspectRatio: .95,
+                          mainAxisExtent: MediaQuery.textScalerOf(context).scale(14) + 34,
                           mainAxisSpacing: 3,
                           crossAxisSpacing: 3,
                         ),
@@ -197,9 +197,9 @@ class _PlannerPageState extends State<PlannerPage> {
                               ),
                               child: Column(
                                 children: [
-                                  Text(
-                                    '${day.day}',
-                                    style: const TextStyle(fontSize: 11),
+                                  FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: Text('${day.day}', style: const TextStyle(fontSize: 12)),
                                   ),
                                   Expanded(
                                     child: FittedBox(
@@ -494,6 +494,7 @@ class _PracticeEditorState extends State<_PracticeEditor> {
               ],
             ),
             DropdownButtonFormField<ScheduleRepeat>(
+              isExpanded: true,
               initialValue: _repeat,
               decoration: InputDecoration(
                 labelText: context.t('繰り返し', 'Repeat'),
@@ -515,6 +516,7 @@ class _PracticeEditorState extends State<_PracticeEditor> {
                   : (value) => setState(() => _repeat = value!),
             ),
             DropdownButtonFormField<int>(
+              isExpanded: true,
               initialValue: _lead,
               decoration: InputDecoration(
                 labelText: context.t('リマインダー', 'Reminder'),

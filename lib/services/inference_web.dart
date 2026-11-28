@@ -8,6 +8,9 @@ import 'vision_pose.dart';
 @JS('bottleFlipPrepareDetector')
 external JSPromise<JSBoolean> _prepare();
 
+@JS('bottleFlipReleaseDetector')
+external void _release();
+
 @JS('bottleFlipDetectBottles')
 external JSPromise<JSArray<_Box>> _detect(
   JSUint8Array pixels,
@@ -25,10 +28,17 @@ extension type _Box(JSObject _) implements JSObject {
 
 BottleInference createInference() => _BrowserInference();
 
-class _BrowserInference implements BottleInference, PreparableInference {
+class _BrowserInference
+    implements BottleInference, PreparableInference, SessionInference {
   @override
   Future<void> prepare() async {
-    final loaded = await _prepare().toDart.timeout(const Duration(seconds: 20));
+    final loaded = await _prepare().toDart.timeout(
+      const Duration(seconds: 90),
+      onTimeout: () {
+        _release();
+        throw const CaptureException(CaptureIssue.modelFailed);
+      },
+    );
     if (!loaded.toDart) throw const CaptureException(CaptureIssue.modelFailed);
   }
 
@@ -47,7 +57,7 @@ class _BrowserInference implements BottleInference, PreparableInference {
       final right = math.min(width, box.x + box.width);
       final bottom = math.min(height, box.y + box.height);
       if (right - left < 10 || bottom - top < 10) continue;
-      final pose = bottlePose(frame, left, top, right, bottom);
+      final pose = trackedBottlePose(frame, left, top, right, bottom);
       found.add(
         TrackedBottle(
           x: left / width,
@@ -65,5 +75,8 @@ class _BrowserInference implements BottleInference, PreparableInference {
   }
 
   @override
-  Future<void> dispose() async {}
+  void releaseSession() => _release();
+
+  @override
+  Future<void> dispose() async => releaseSession();
 }

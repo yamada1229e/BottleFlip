@@ -8,3 +8,5 @@ Future<void> checkForUpdate() async {}
 void setAppBadge(int count) {}
 void enableSound(bool value) {}
 void playSound(AppSound sound) {}
+
+Future<void> prepareOffline() async {}

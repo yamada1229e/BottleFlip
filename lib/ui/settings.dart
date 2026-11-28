@@ -183,6 +183,7 @@ class SettingsPage extends StatelessWidget {
         _SettingsGroup(
           children: [
             ExpansionTile(
+              key: const PageStorageKey('notices'),
               leading: const Icon(Icons.notifications_none_rounded),
               title: Text(context.t('アプリ内通知', 'In-app notifications')),
               children: [
@@ -202,6 +203,7 @@ class SettingsPage extends StatelessWidget {
               ],
             ),
             ExpansionTile(
+              key: const PageStorageKey('sounds'),
               leading: const Icon(Icons.volume_up_outlined),
               title: Text(context.t('効果音', 'Sound effects')),
               children: [

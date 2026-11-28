@@ -177,7 +177,7 @@ class RuleChange {
   };
 }
 
-bool _smallJpeg(List<int> bytes) {
+bool boundedJpeg(List<int> bytes, int maxSide) {
   if (bytes.length < 15 ||
       bytes[0] != 0xff ||
       bytes[1] != 0xd8 ||
@@ -197,7 +197,9 @@ bool _smallJpeg(List<int> bytes) {
       if (foundFrame || length < 8 || bytes[position + 2] != 8) return false;
       final height = bytes[position + 3] * 256 + bytes[position + 4];
       final width = bytes[position + 5] * 256 + bytes[position + 6];
-      if (height < 1 || height > 256 || width < 1 || width > 256) return false;
+      if (height < 1 || height > maxSide || width < 1 || width > maxSide) {
+        return false;
+      }
       foundFrame = true;
     } else if (marker >= 0xc0 &&
         marker <= 0xcf &&
@@ -258,7 +260,7 @@ class BottleProfile {
     final photo = json['photo'] as String?;
     if (photo != null) {
       if (photo.length > 60000) throw const FormatException('Photo too large');
-      if (!_smallJpeg(base64Decode(photo))) {
+      if (!boundedJpeg(base64Decode(photo), 256)) {
         throw const FormatException('Invalid photo');
       }
     }

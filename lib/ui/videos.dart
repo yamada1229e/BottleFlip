@@ -34,16 +34,16 @@ class _VideosPageState extends State<VideosPage> {
   bool _busy = false;
   Outcome? _outcome;
 
-  Iterable<FlipRecord> _related(VideoEntry entry) =>
-      widget.controller.data.records.where(
-        (record) =>
-            entry.sessionId != null &&
-            record.sessionId == entry.sessionId &&
-            !record.at.isBefore(entry.created) &&
-            !record.at.isAfter(
-              entry.created.add(Duration(milliseconds: entry.durationMs)),
-            ),
-      );
+  Iterable<FlipRecord> _related(VideoEntry entry) => entry.sessionId == null
+      ? const []
+      : widget.controller.data.records.where(
+          (record) =>
+              record.sessionId == entry.sessionId &&
+              !record.at.isBefore(entry.created) &&
+              !record.at.isAfter(
+                entry.created.add(Duration(milliseconds: entry.durationMs)),
+              ),
+        );
 
   Future<void> _run(
     Future<void> Function() action, {
@@ -82,84 +82,82 @@ class _VideosPageState extends State<VideosPage> {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: Text(context.t('動画ライブラリ', 'Video library'))),
-    body: PageBody(
-      storageKey: 'videos',
-      children: [
-        Text(
-          context.t(
-            '動画はこの端末に保存され、計測用の JSON バックアップには含まれません。',
-            'Videos stay on this device and are outside measurement JSON backups.',
-          ),
-        ),
-        SwitchListTile(
-          value: _onlyFavorites,
-          title: Text(context.t('お気に入りのみ', 'Favorites only')),
-          onChanged: (value) => setState(() => _onlyFavorites = value),
-        ),
-        DropdownButtonFormField<Outcome>(
-          initialValue: _outcome,
-          decoration: InputDecoration(
-            labelText: context.t('関連する判定', 'Related outcomes'),
-          ),
-          items: [
-            DropdownMenuItem(value: null, child: Text(context.t('すべて', 'All'))),
-            for (final value in const [
-              Outcome.upright,
-              Outcome.cap,
-              Outcome.miss,
-            ])
-              DropdownMenuItem(
-                value: value,
-                child: Text(context.outcome(value)),
+    body: FutureBuilder<List<VideoEntry>>(
+      future: _items,
+      builder: (context, snapshot) {
+        final videos = (snapshot.data ?? const <VideoEntry>[])
+            .where(
+              (item) =>
+                  (widget.relatedSession == null ||
+                      item.sessionId == widget.relatedSession) &&
+                  (widget.day == null ||
+                      dayOf(item.created) == dayOf(widget.day!)) &&
+                  (widget.player == null || item.playerId == widget.player) &&
+                  (!_onlyFavorites || item.favorite) &&
+                  (_outcome == null ||
+                      _related(item)
+                          .any((record) => record.outcome == _outcome)),
+            )
+            .toList();
+        return PageBody(
+          storageKey: 'videos',
+          slivers: [
+            SliverList.builder(
+              itemCount: videos.length,
+              itemBuilder: (context, index) => Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: _entry(context, videos[index]),
               ),
+            ),
           ],
-          onChanged: (value) => setState(() => _outcome = value),
-        ),
-        FutureBuilder<List<VideoEntry>>(
-          future: _items,
-          builder: (context, snapshot) {
-            if (snapshot.hasError) {
-              return Column(
-                children: [
-                  Text(context.t('動画を読み込めませんでした', 'Could not load videos')),
-                  TextButton(
-                    onPressed: () => setState(() => _items = library.list()),
-                    child: Text(context.t('再試行', 'Retry')),
-                  ),
-                ],
-              );
-            }
-            if (!snapshot.hasData) return const LinearProgressIndicator();
-            final videos = snapshot.data!
-                .where(
-                  (item) =>
-                      (widget.relatedSession == null ||
-                          item.sessionId == widget.relatedSession) &&
-                      (widget.day == null ||
-                          dayOf(item.created) == dayOf(widget.day!)) &&
-                      (widget.player == null ||
-                          item.playerId == widget.player) &&
-                      (!_onlyFavorites || item.favorite) &&
-                      (_outcome == null ||
-                          _related(item)
-                              .any((record) => record.outcome == _outcome)),
-                )
-                .toList();
-            if (videos.isEmpty) {
-              return Text(context.t('動画がありません', 'No matching videos'));
-            }
-            return Column(
-              children: [
-                for (final entry in videos)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: _entry(context, entry),
+          children: [
+            Text(
+              context.t(
+                '動画はこの端末に保存され、計測用の JSON バックアップには含まれません。',
+                'Videos stay on this device and are outside measurement JSON backups.',
+              ),
+            ),
+            SwitchListTile(
+              value: _onlyFavorites,
+              title: Text(context.t('お気に入りのみ', 'Favorites only')),
+              onChanged: (value) => setState(() => _onlyFavorites = value),
+            ),
+            DropdownButtonFormField<Outcome>(
+              isExpanded: true,
+              initialValue: _outcome,
+              decoration: InputDecoration(
+                labelText: context.t('関連する判定', 'Related outcomes'),
+              ),
+              items: [
+                DropdownMenuItem(
+                  value: null,
+                  child: Text(context.t('すべて', 'All')),
+                ),
+                for (final value in const [
+                  Outcome.upright,
+                  Outcome.cap,
+                  Outcome.miss,
+                ])
+                  DropdownMenuItem(
+                    value: value,
+                    child: Text(context.outcome(value)),
                   ),
               ],
-            );
-          },
-        ),
-      ],
+              onChanged: (value) => setState(() => _outcome = value),
+            ),
+            if (snapshot.hasError) ...[
+              Text(context.t('動画を読み込めませんでした', 'Could not load videos')),
+              TextButton(
+                onPressed: () => setState(() => _items = library.list()),
+                child: Text(context.t('再試行', 'Retry')),
+              ),
+            ] else if (!snapshot.hasData)
+              const LinearProgressIndicator()
+            else if (videos.isEmpty)
+              Text(context.t('動画がありません', 'No matching videos')),
+          ],
+        );
+      },
     ),
   );
 
@@ -215,6 +213,13 @@ class _VideosPageState extends State<VideosPage> {
                     ),
             ),
           ),
+          if (entry.id.startsWith('interrupted-'))
+            Text(
+              context.t(
+                '中断から回収した録画です。保存された区間を再生・書き出しできますが、途中終了で再生できない場合があります。',
+                'Recovered recording. Saved data can be exported. An interrupted file may not play.',
+              ),
+            ),
           Wrap(
             spacing: 6,
             children: [
@@ -341,14 +346,11 @@ class _PlayerState extends State<_Player> {
             child: Stack(
               children: [
                 Positioned.fill(
-                  child: KeyedSubtree(
-                    key: ValueKey((_speed, _scene)),
-                    child: videoView(
-                      widget.media.url,
-                      _speed,
-                      startMs: _scene?.startMs,
-                      endMs: _scene?.endMs,
-                    ),
+                  child: videoView(
+                    widget.media.url,
+                    _speed,
+                    startMs: _scene?.startMs,
+                    endMs: _scene?.endMs,
                   ),
                 ),
                 if (_overlay)
@@ -403,6 +405,7 @@ class _PlayerState extends State<_Player> {
             ),
           if (_exporting) const LinearProgressIndicator(),
           DropdownButtonFormField<double>(
+            isExpanded: true,
             initialValue: _speed,
             decoration: InputDecoration(
               labelText: context.t('再生速度', 'Playback speed'),

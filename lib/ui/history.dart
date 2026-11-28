@@ -30,6 +30,8 @@ class _HistoryPageState extends State<HistoryPage> {
   Outcome? outcome;
   Period period = Period.all;
   int limit = 40;
+  Object? _filter;
+  List<FlipRecord> _results = const [];
 
   @override
   void initState() {
@@ -48,24 +50,51 @@ class _HistoryPageState extends State<HistoryPage> {
         player is String && controller.player(player as String) == null
         ? PlayerChoice.all
         : player;
-    final scoped = forPeriod(
-      filterPlayer(
-        controller.data.records.where(
-          (r) =>
-              (widget.relatedSession == null ||
-                  r.sessionId == widget.relatedSession) &&
-              (widget.day == null || dayOf(r.at) == dayOf(widget.day!)),
-        ),
-        selection,
-      ),
-      period,
-      controller.now,
-    );
-    final records = ordered(
-      scoped.where((record) => outcome == null || record.outcome == outcome),
-    ).reversed.toList();
+    final filter = (controller.data.records, selection, widget.relatedSession, widget.day,
+        outcome, period, period == Period.all ? null : dayOf(controller.now));
+    if (_filter != filter) {
+      final scoped = forPeriod(
+        filterPlayer(controller.data.records.where((record) =>
+          (widget.relatedSession == null || record.sessionId == widget.relatedSession) &&
+          (widget.day == null || dayOf(record.at) == dayOf(widget.day!)) &&
+          (outcome == null || record.outcome == outcome)), selection),
+        period,
+        controller.now,
+      );
+      _results = ordered(scoped);
+      _filter = filter;
+    }
+    final records = _results;
     return PageBody(
       storageKey: 'history',
+      slivers: [
+        if (records.isNotEmpty)
+          SliverList.builder(
+            itemCount: records.length.clamp(0, limit),
+            itemBuilder: (context, index) => Material(
+              color: context.surface,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.vertical(
+                  top: index == 0 ? const Radius.circular(16) : Radius.zero,
+                  bottom: index + 1 == records.length || index + 1 == limit
+                      ? const Radius.circular(16) : Radius.zero,
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: _HistoryRow(records[records.length - 1 - index], controller),
+            ),
+          ),
+        if (records.length > limit)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 14),
+              child: OutlinedButton(
+                onPressed: () => setState(() => limit += 40),
+                child: Text(context.t('さらに表示', 'Show more')),
+              ),
+            ),
+          ),
+      ],
       children: [
         PageHeading(
           context.t('履歴', 'History'),
@@ -142,28 +171,6 @@ class _HistoryPageState extends State<HistoryPage> {
               ),
             ),
           )
-        else ...[
-          Surface(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Column(
-              children: [
-                for (final (index, record) in records.take(limit).indexed) ...[
-                  if (index > 0)
-                    Divider(height: 1, indent: 68, color: context.border),
-                  _HistoryRow(record, controller),
-                ],
-              ],
-            ),
-          ),
-          if (records.length > limit)
-            Padding(
-              padding: const EdgeInsets.only(top: 14),
-              child: OutlinedButton(
-                onPressed: () => setState(() => limit += 40),
-                child: Text(context.t('さらに表示', 'Show more')),
-              ),
-            ),
-        ],
       ],
     );
   }
@@ -176,7 +183,8 @@ class _Filters extends StatelessWidget {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
-      final count = constraints.maxWidth >= 600 ? children.length : 2;
+      final fieldWidth = MediaQuery.textScalerOf(context).scale(165);
+      final count = (constraints.maxWidth / fieldWidth).floor().clamp(1, children.length);
       final width = (constraints.maxWidth - (count - 1) * 10) / count;
       return Wrap(
         spacing: 10,
@@ -351,6 +359,7 @@ class _RecordDialogState extends State<_RecordDialog> {
                   const SizedBox(height: 12),
                 ],
                 DropdownButtonFormField<Outcome>(
+                  isExpanded: true,
                   initialValue: outcome,
                   decoration: InputDecoration(
                     labelText: context.t('判定を修正', 'Correct result'),

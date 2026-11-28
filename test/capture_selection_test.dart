@@ -39,7 +39,7 @@ class _Camera implements CameraPort {
   }
 
   @override
-  Future<void> close() async => _open = false;
+  Future<void> close({bool discardRecording = false}) async => _open = false;
   @override
   void dispose() {}
 

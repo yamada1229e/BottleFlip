@@ -146,7 +146,16 @@ Future<web.Blob> renderClip(
   } finally {
     guard?.cancel();
     stop();
+    recorder?.ondataavailable = null;
+    recorder?.onerror = null;
+    recorder?.onstop = null;
+    chunks.clear();
     video.pause();
+    video.onloadeddata = null;
+    video.onerror = null;
+    video.onseeked = null;
+    video.onended = null;
+    video.ontimeupdate = null;
     video.removeAttribute('src');
     video.load();
     for (final track

@@ -86,7 +86,8 @@ class _StatisticsPageState extends State<StatisticsPage> {
         const SizedBox(height: 16),
         LayoutBuilder(
           builder: (context, constraints) {
-            final columns = constraints.maxWidth >= 730 ? 3 : 2;
+            final minimum = MediaQuery.textScalerOf(context).scale(133);
+            final columns = ((constraints.maxWidth + 10) / (minimum + 10)).floor().clamp(1, 3);
             final width = (constraints.maxWidth - (columns - 1) * 10) / columns;
             return Wrap(
               spacing: 10,

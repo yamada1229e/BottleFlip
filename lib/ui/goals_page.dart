@@ -266,6 +266,7 @@ class _GoalEditorState extends State<_GoalEditor> {
           children: [
             if (widget.period == GoalPeriod.daily)
               DropdownButtonFormField<int>(
+                isExpanded: true,
                 initialValue: _weekday,
                 decoration: InputDecoration(
                   labelText: context.t('曜日', 'Weekday'),

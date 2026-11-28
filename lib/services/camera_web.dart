@@ -1,13 +1,12 @@
 import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
-import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:web/web.dart' as web;
 
 import '../domain/models.dart';
 import 'camera_quality.dart';
+import 'frame_sampler_web.dart';
 import 'capture_errors_web.dart';
 import 'capture_ports.dart';
 import 'overlay_web.dart';
@@ -25,21 +24,25 @@ extension type _DetectedCode(JSObject _) implements JSObject {
 
 CameraPort createCamera() => _BrowserCamera();
 
-class _BrowserCamera implements CameraPort {
+class _BrowserCamera implements CameraPort, RegionCamera {
   final _faults = StreamController<CaptureIssue>.broadcast();
+  // One decoder backs both the visible preview and the sampled/overlay frames.
   final _video = web.HTMLVideoElement()
     ..muted = true
     ..setAttribute('playsinline', '');
-  final _canvas = web.HTMLCanvasElement();
+  final _sampler = VideoFrameSampler();
+  static final _canCaptureCanvas = web.HTMLCanvasElement()
+      .hasProperty('captureStream'.toJS)
+      .toDart;
   web.MediaStream? _stream, _audio;
   web.MediaRecorder? _recording;
-  Completer<({web.Blob? file, CaptureIssue? issue})>? _result;
+  Completer<void>? _recordingStopped;
+  Completer<void>? _mediaCancelled;
+  bool _savingRecording = false;
+  RecordingDraft? _draft;
   Stopwatch? _clock;
-  DateTime? _started;
   String? _thumbnail;
-  MediaSettings? _recordingSettings;
   OverlayStream? _overlay;
-  bool _withAudio = false;
   Timer? _limit;
   bool _disposed = false, _opening = false, _startingRecording = false;
   int _generation = 0;
@@ -66,12 +69,12 @@ class _BrowserCamera implements CameraPort {
   bool get recordingActive => _recording?.state == 'recording';
   @override
   bool get hasPendingVideo =>
-      recording && !recordingActive && _result?.isCompleted == true;
+      recording && !recordingActive && _recordingStopped?.isCompleted == true;
   @override
   bool get supportsOverlay =>
       supportsVideo &&
       _video.hasProperty('requestVideoFrameCallback'.toJS).toDart &&
-      _canvas.hasProperty('captureStream'.toJS).toDart;
+      _canCaptureCanvas;
   @override
   bool get supportsBarcode =>
       globalContext.hasProperty('BarcodeDetector'.toJS).toDart;
@@ -85,13 +88,9 @@ class _BrowserCamera implements CameraPort {
 
   @override
   void attachPreview(Object element) {
-    final preview = element as web.HTMLVideoElement;
-    preview
-      ..srcObject = _stream
-      ..muted = true
-      ..autoplay = true
-      ..setAttribute('playsinline', '');
-    preview.style
+    final host = element as web.HTMLElement;
+    host.append(_video);
+    _video.style
       ..width = '100%'
       ..height = '100%'
       ..objectFit = 'contain'
@@ -171,7 +170,10 @@ class _BrowserCamera implements CameraPort {
     if (unavailable case final issue?) throw CaptureException(issue);
     try {
       final devices =
-          (await web.window.navigator.mediaDevices.enumerateDevices().toDart)
+          (await web.window.navigator.mediaDevices
+                  .enumerateDevices()
+                  .toDart
+                  .timeout(const Duration(seconds: 5)))
               .toDart;
       return [
         for (final item in devices)
@@ -194,20 +196,18 @@ class _BrowserCamera implements CameraPort {
     final generation = _generation;
     try {
       await closing;
+      if (generation != _generation || _disposed) {
+        throw const CaptureException(CaptureIssue.disconnected);
+      }
       final video = {
         if (options.deviceId != null) 'deviceId': {'exact': options.deviceId},
         if (options.deviceId == null && options.facing != null)
           'facingMode': {'ideal': options.facing},
         ..._videoConstraints(options.quality),
       };
-      final stream = await web.window.navigator.mediaDevices
-          .getUserMedia(
-            web.MediaStreamConstraints(
-              video: video.jsify()!,
-              audio: false.toJS,
-            ),
-          )
-          .toDart;
+      final stream = await _requestMedia(
+        web.MediaStreamConstraints(video: video.jsify()!, audio: false.toJS),
+      );
       if (generation != _generation || _disposed) {
         _stop(stream);
         throw const CaptureException(CaptureIssue.disconnected);
@@ -223,7 +223,7 @@ class _BrowserCamera implements CameraPort {
       for (final track in stream.getVideoTracks().toDart) {
         track.onended = ((web.Event _) {
           if (generation != _generation || _disposed) return;
-          unawaited(close());
+          unawaited(suspend());
           _faults.add(CaptureIssue.disconnected);
         }).toJS;
       }
@@ -234,6 +234,41 @@ class _BrowserCamera implements CameraPort {
       throw browserFailure(error);
     } finally {
       _opening = false;
+    }
+  }
+
+  Future<web.MediaStream> _requestMedia(
+    web.MediaStreamConstraints constraints,
+  ) async {
+    if (web.document.hidden || _disposed) {
+      throw const CaptureException(CaptureIssue.disconnected);
+    }
+    final cancelled = _mediaCancelled = Completer<void>();
+    try {
+      final opening = web.window.navigator.mediaDevices
+          .getUserMedia(constraints)
+          .toDart
+          .then((stream) {
+            if (!cancelled.isCompleted && !_disposed && !web.document.hidden) {
+              return stream;
+            }
+            _stop(stream);
+            throw const CaptureException(CaptureIssue.disconnected);
+          });
+      return await Future.any([
+        opening,
+        cancelled.future.then<web.MediaStream>((_) {
+          throw const CaptureException(CaptureIssue.disconnected);
+        }),
+      ]).timeout(
+        const Duration(seconds: 45),
+        onTimeout: () {
+          throw const CaptureException(CaptureIssue.permission);
+        },
+      );
+    } finally {
+      if (!cancelled.isCompleted) cancelled.complete();
+      if (identical(_mediaCancelled, cancelled)) _mediaCancelled = null;
     }
   }
 
@@ -328,22 +363,14 @@ class _BrowserCamera implements CameraPort {
   }
 
   @override
-  CameraFrame? frame(int ms) {
-    if (!hasFrame) return null;
-    final longSide = math.max(_video.videoWidth, _video.videoHeight);
-    final scale = math.min(1.0, 320 / longSide);
-    final width = math.max(1, (_video.videoWidth * scale).round());
-    final height = math.max(1, (_video.videoHeight * scale).round());
-    if (_canvas.width != width || _canvas.height != height) {
-      _canvas
-        ..width = width
-        ..height = height;
-    }
-    final context = _canvas.getContext('2d') as web.CanvasRenderingContext2D;
-    context.drawImage(_video, 0, 0, width, height);
-    final rgba = context.getImageData(0, 0, width, height).data.toDart;
-    return CameraFrame(width, height, Uint8List.fromList(rgba), ms);
-  }
+  CameraFrame? frame(int ms) =>
+      hasFrame && !web.document.hidden ? _sampler.sample(_video, ms) : null;
+
+  @override
+  CameraFrame? frameNear(int ms, OverlayBox region) =>
+      hasFrame && !web.document.hidden
+      ? _sampler.sample(_video, ms, region)
+      : null;
 
   @override
   Future<void> beginRecording({
@@ -362,11 +389,9 @@ class _BrowserCamera implements CameraPort {
     _startingRecording = true;
     try {
       if (microphone) {
-        final audio = await web.window.navigator.mediaDevices
-            .getUserMedia(
-              web.MediaStreamConstraints(video: false.toJS, audio: true.toJS),
-            )
-            .toDart;
+        final audio = await _requestMedia(
+          web.MediaStreamConstraints(video: false.toJS, audio: true.toJS),
+        );
         if (_disposed || generation != _generation) {
           _stop(audio);
           throw const CaptureException(CaptureIssue.disconnected);
@@ -384,40 +409,53 @@ class _BrowserCamera implements CameraPort {
         ...(_overlay?.stream ?? stream).getVideoTracks().toDart,
         ...?_audio?.getAudioTracks().toDart,
       ];
-      _withAudio = _audio?.getAudioTracks().toDart.isNotEmpty ?? false;
+      final withAudio = _audio?.getAudioTracks().toDart.isNotEmpty ?? false;
       final recorder = web.MediaRecorder(
         web.MediaStream(tracks.toJS),
         web.MediaRecorderOptions(mimeType: mime),
       );
-      final result = Completer<({web.Blob? file, CaptureIssue? issue})>();
-      final chunks = <web.Blob>[];
+      final stopped = Completer<void>();
       var size = 0;
-      void fail(CaptureIssue issue) {
-        if (result.isCompleted) return;
-        chunks.clear();
-        result.complete((file: null, issue: issue));
-        unawaited(close());
-        if (!_disposed) _faults.add(issue);
-      }
-
-      void stopAtLimit() {
+      void stopWith(CaptureIssue issue) {
         if (recorder.state != 'recording') return;
         _clock?.stop();
         recorder.stop();
-        if (!_disposed) _faults.add(CaptureIssue.limit);
+        if (!_disposed) _faults.add(issue);
       }
 
+      final settings = _settings;
+      final draft = RecordingDraft(
+        VideoEntry(
+          id: 'interrupted-${web.window.crypto.randomUUID()}',
+          created: DateTime.now(),
+          durationMs: 0,
+          mime: recorder.mimeType,
+          size: 0,
+          width: settings?.width,
+          height: settings?.height,
+          fps: settings?.fps,
+          hasAudio: withAudio,
+        ),
+        stopWith,
+      );
+      _draft = draft;
       recorder.ondataavailable = ((web.BlobEvent event) {
-        if (result.isCompleted || event.data.size == 0) return;
-        size += event.data.size;
-        if (size > 96 * 1024 * 1024) {
-          fail(CaptureIssue.limit);
-        } else {
-          chunks.add(event.data);
-          if (size >= 88 * 1024 * 1024) stopAtLimit();
+        if (stopped.isCompleted || event.data.size == 0) return;
+        if (size + event.data.size > 96 * 1024 * 1024) {
+          if (recorder.state == 'recording') {
+            stopWith(CaptureIssue.limit);
+          } else if (!_disposed) {
+            _faults.add(CaptureIssue.limit);
+          }
+          return;
         }
+        size += event.data.size;
+        draft.append(event.data, _clock?.elapsedMilliseconds ?? 0);
+        if (size >= 88 * 1024 * 1024) stopWith(CaptureIssue.limit);
       }).toJS;
-      recorder.onerror = ((web.Event _) => fail(CaptureIssue.invalidData)).toJS;
+      recorder.onerror = ((web.Event _) => stopWith(
+        CaptureIssue.invalidData,
+      )).toJS;
       recorder.onstop = ((web.Event _) {
         if (identical(_recording, recorder)) {
           _clock?.stop();
@@ -426,25 +464,17 @@ class _BrowserCamera implements CameraPort {
           _overlay?.close();
           _overlay = null;
         }
-        if (result.isCompleted) return;
-        try {
-          final file = web.Blob(
-            <JSAny>[...chunks].toJS,
-            web.BlobPropertyBag(type: recorder.mimeType),
-          );
-          result.complete((file: file, issue: null));
-        } catch (_) {
-          fail(CaptureIssue.invalidData);
-        }
+        if (!stopped.isCompleted) stopped.complete();
       }).toJS;
       _thumbnail = _takeThumbnail();
       recorder.start(1000);
       _recording = recorder;
-      _result = result;
-      _recordingSettings = _settings;
-      _started = DateTime.now();
+      _recordingStopped = stopped;
       _clock = Stopwatch()..start();
-      _limit = Timer(const Duration(minutes: 10), stopAtLimit);
+      _limit = Timer(
+        const Duration(minutes: 10),
+        () => stopWith(CaptureIssue.limit),
+      );
     } catch (error) {
       _clearRecording();
       throw browserFailure(error);
@@ -471,76 +501,75 @@ class _BrowserCamera implements CameraPort {
     String? bottleId,
     String? sessionId,
   }) async {
-    final recorder = _recording, result = _result;
-    if (recorder == null || result == null) {
+    final draft = _draft, stopped = _recordingStopped;
+    if (draft == null || stopped == null) {
       throw const CaptureException(CaptureIssue.disconnected);
     }
-    final duration = _clock!.elapsedMilliseconds;
-    final settings = _recordingSettings;
-    final started = _started!;
-    var retain = false;
+    if (_savingRecording) throw const CaptureException(CaptureIssue.busy);
+    _savingRecording = true;
     try {
-      if (recorder.state != 'inactive') recorder.stop();
-      final captured = await result.future.timeout(const Duration(seconds: 8));
-      if (captured.issue case final issue?) throw CaptureException(issue);
-      final blob = captured.file!;
-      if (blob.size == 0) {
+      _stopRecorder();
+      await stopped.future.timeout(const Duration(seconds: 8));
+      final size = await draft.size();
+      if (size == 0) {
+        _clearRecording();
         throw const CaptureException(CaptureIssue.invalidData);
       }
       final entry = VideoEntry(
         id: id,
-        created: started,
-        durationMs: duration,
-        mime: blob.type,
-        size: blob.size,
-        width: settings?.width,
-        height: settings?.height,
-        fps: settings?.fps,
+        created: draft.metadata.created,
+        durationMs: draft.durationMs,
+        mime: draft.metadata.mime,
+        size: size,
+        width: draft.metadata.width,
+        height: draft.metadata.height,
+        fps: draft.metadata.fps,
         playerId: playerId,
         bottleId: bottleId,
         sessionId: sessionId,
         thumbnail: _thumbnail,
-        hasAudio: _withAudio,
+        hasAudio: draft.metadata.hasAudio,
       );
-      try {
-        await storeRecording(entry, blob);
-      } catch (_) {
-        retain = true;
-        throw const CaptureException(CaptureIssue.storage);
-      }
+      await draft.save(entry);
+      _clearRecording();
       return entry;
     } finally {
-      if (!retain) _clearRecording();
+      _savingRecording = false;
     }
   }
 
   @override
   Future<void> downloadPendingVideo() async {
-    final pending = _result;
-    if (!hasPendingVideo || pending == null) {
+    final draft = _draft;
+    if (!hasPendingVideo || draft == null) {
       throw const CaptureException(CaptureIssue.invalidData);
     }
-    final captured = await pending.future;
-    final blob = captured.file;
-    if (blob == null) {
-      throw CaptureException(captured.issue ?? CaptureIssue.invalidData);
-    }
-    final extension = blob.type.startsWith('video/mp4')
-        ? 'mp4'
-        : blob.type.startsWith('video/quicktime')
-        ? 'mov'
-        : 'webm';
+    final blob = await draft.file();
+    if (blob.size == 0) throw const CaptureException(CaptureIssue.invalidData);
     downloadVideoBlob(
       blob,
-      'bottleflip-video-${_started!.millisecondsSinceEpoch}.$extension',
+      'bottleflip-video-${draft.metadata.created.millisecondsSinceEpoch}.${draft.metadata.extension}',
     );
+  }
+
+  void _stopRecorder() {
+    _clock?.stop();
+    final recorder = _recording;
+    if (recorder != null && recorder.state != 'inactive') recorder.stop();
   }
 
   void _clearRecording() {
     _limit?.cancel();
     _limit = null;
+    final recorder = _recording;
+    recorder?.ondataavailable = null;
+    recorder?.onerror = null;
+    recorder?.onstop = null;
     _recording = null;
-    _result = null;
+    _recordingStopped = null;
+    _draft = null;
+    _thumbnail = null;
+    _clock = null;
     _stop(_audio);
     _audio = null;
     _overlay?.close();
@@ -555,19 +584,31 @@ class _BrowserCamera implements CameraPort {
   }
 
   @override
-  Future<void> close() async {
+  Future<void> suspend() async {
+    _sampler.clear();
     _generation++;
-    final recorder = _recording;
-    final result = _result;
-    if (result != null && !result.isCompleted) {
-      result.complete((file: null, issue: CaptureIssue.disconnected));
-    }
-    if (recorder != null && recorder.state != 'inactive') recorder.stop();
-    _clearRecording();
+    final cancelled = _mediaCancelled;
+    if (cancelled != null && !cancelled.isCompleted) cancelled.complete();
+    _stopRecorder();
+    _stop(_audio);
+    _audio = null;
     _stop(_stream);
     _stream = null;
     _requested = null;
+    _video.pause();
     _video.srcObject = null;
+    _video.remove();
+  }
+
+  @override
+  Future<void> close({bool discardRecording = false}) async {
+    await suspend();
+    if (discardRecording && _draft != null) {
+      if (_savingRecording) throw const CaptureException(CaptureIssue.busy);
+      await _recordingStopped?.future.timeout(const Duration(seconds: 8));
+      await _draft?.discard();
+    }
+    _clearRecording();
   }
 
   @override

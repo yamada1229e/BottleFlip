@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:bottleflip/domain/models.dart';
 import 'package:bottleflip/services/capture_ports.dart';
+import 'package:bottleflip/services/frame_sampler_web.dart';
 import 'package:bottleflip/services/judgment.dart';
 import 'package:bottleflip/services/inference_web.dart';
 import 'package:bottleflip/services/vision.dart';
@@ -58,8 +59,10 @@ Future<int> verifyBrowserVision() async {
 
 Future<String> reviewPublicFlipVideo() async {
   final model = createInference();
+  final init = Stopwatch()..start();
   await (model as PreparableInference).prepare();
-  final response = await web.window.fetch('/public-flip.webm'.toJS).toDart;
+  init.stop();
+  final response = await web.window.fetch('/evaluation-clip'.toJS).toDart;
   check(response.ok, 'Could not load the local public flip fixture');
   final url = web.URL.createObjectURL(await response.blob().toDart);
   final video = web.HTMLVideoElement()..preload = 'auto';
@@ -70,11 +73,9 @@ Future<String> reviewPublicFlipVideo() async {
     }).toJS;
     video.src = url;
     await ready.future.timeout(const Duration(seconds: 10));
-    final scale = 320 / math.max(video.videoWidth, video.videoHeight);
-    final canvas = web.HTMLCanvasElement()
-      ..width = (video.videoWidth * scale).round()
-      ..height = (video.videoHeight * scale).round();
-    final context = canvas.getContext('2d') as web.CanvasRenderingContext2D;
+    final sampler = VideoFrameSampler();
+    final latencies = <int>[];
+    var roiFrames = 0;
     final tracker = VisionTracker(MeasurementRules.defaults);
     final fusion = MeasurementFusion(
       CaptureMode.camera,
@@ -94,14 +95,23 @@ Future<String> reviewPublicFlipVideo() async {
           await seeked.future.timeout(const Duration(seconds: 3));
         }
       }
-      context.drawImage(video, 0, 0, canvas.width, canvas.height);
-      final rgba = context
-          .getImageData(0, 0, canvas.width, canvas.height)
-          .data
-          .toDart;
-      final candidates = await model.detect(
-        CameraFrame(canvas.width, canvas.height, Uint8List.fromList(rgba), ms),
+      final target = tracker.target;
+      final watch = Stopwatch()..start();
+      final frame = sampler.sample(
+        video,
+        ms,
+        target == null
+            ? null
+            : (
+                x: target.x,
+                y: target.y,
+                width: target.width,
+                height: target.height,
+              ),
       );
+      if (frame.detail != null) roiFrames++;
+      final candidates = await model.detect(frame);
+      latencies.add(watch.elapsedMicroseconds);
       frames++;
       if (candidates.isNotEmpty) detections++;
       if (candidates.any((item) => item.neckDirectionX != null)) signed++;
@@ -115,10 +125,14 @@ Future<String> reviewPublicFlipVideo() async {
         }
       }
     }
+    sampler.clear();
+    latencies.sort();
+    final median = latencies[latencies.length ~/ 2] / 1000;
+    final p95 = latencies[((latencies.length - 1) * .95).round()] / 1000;
     final classification = counts.entries
         .map((item) => '${item.key.name}=${item.value}')
         .join(', ');
-    return 'public flip video: $detections/$frames frames with bottle detections, $signed with a signed pose, judgments ${classification.isEmpty ? "none" : classification}';
+    return 'public flip video: $detections/$frames frames with bottle detections, $signed with a signed pose, $roiFrames detailed ROIs, initialization ${init.elapsedMilliseconds}ms, sampled frame processing p50 ${median.toStringAsFixed(1)}ms/p95 ${p95.toStringAsFixed(1)}ms, judgments ${classification.isEmpty ? "none" : classification}';
   } finally {
     video.removeAttribute('src');
     video.load();

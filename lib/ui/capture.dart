@@ -34,7 +34,7 @@ class CapturePage extends StatefulWidget {
 }
 
 class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
-  FlipController get controller => widget.controller;
+  late final FlipController controller = widget.controller;
   CameraPort get camera => controller.camera;
   final _water = TextEditingController();
   final _recordTime = Stopwatch();
@@ -48,8 +48,17 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
   bool _recordAtStart = false, _burnOverlay = false;
   String? _recordingStats;
   String _facing = 'environment';
-  bool _mic = false, _tracking = true, _statistics = true, _busy = false;
+  bool _mic = false, _tracking = true, _statistics = true, _working = false;
+  bool _backgrounded = false, _restoreCamera = false, _saveFailed = false;
+  Future<void>? _suspension, _closing;
+  Completer<void>? _action;
+  bool get _busy => _working || _suspension != null || _backgrounded;
   bool _leave = false;
+  List<FlipRecord>? _sourceRows;
+  String? _statsSession;
+  List<FlipRecord> _recent = const [];
+  FlipStats _stats = FlipStats();
+
   int _previewGeneration = 0;
   double? _zoom;
   PracticeSession? _related;
@@ -86,28 +95,72 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.detached) unawaited(_close());
+    if (state == AppLifecycleState.resumed) {
+      _backgrounded = false;
+      if (mounted) setState(() {});
+    } else if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      if (_backgrounded) return;
+      _backgrounded = true;
+      _restoreCamera =
+          _restoreCamera || camera.isOpen && controller.session != null;
+      _suspension ??= _suspendCapture().whenComplete(() {
+        _suspension = null;
+        if (mounted) setState(() {});
+      });
+    }
   }
 
-  Future<void> _close() async {
-    await camera.close();
+  Future<void> _suspendCapture() async {
+    controller.pause();
+    controller.releaseCameraInference();
+    _recordTime.stop();
+    try {
+      // This also invalidates a camera/microphone request awaiting permission.
+      await camera.suspend();
+      final action = _action;
+      if (action != null) await action.future;
+      controller.pause();
+      controller.releaseCameraInference();
+      if (camera.recording) await _saveVideo();
+      if (camera.isOpen) await camera.suspend();
+    } catch (_) {
+      _saveFailed = true;
+    }
+  }
+
+  Future<void> _resume() async {
+    if (_restoreCamera && !camera.isOpen) await _openCamera();
+    _restoreCamera = false;
+    controller.resume();
+  }
+
+  Future<void> _close({bool discard = false}) => _closing ??= () async {
+    await _suspension;
+    if (!discard && camera.hasPendingVideo) {
+      await camera.suspend();
+    } else {
+      await camera.close(discardRecording: discard);
+    }
     await controller.finish();
     _recordTime.stop();
-  }
+  }().whenComplete(() => _closing = null);
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _ticker.cancel();
     unawaited(_faults.cancel());
-    unawaited(_close());
+    unawaited(_close().catchError((Object _) {}));
     _water.dispose();
     super.dispose();
   }
 
   Future<void> _run(Future<void> Function() action) async {
     if (_busy) return;
-    setState(() => _busy = true);
+    _action = Completer<void>();
+    setState(() => _working = true);
     try {
       await action();
     } on CaptureException catch (error) {
@@ -120,7 +173,9 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
         );
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      _action?.complete();
+      _action = null;
+      if (mounted) setState(() => _working = false);
     }
   }
 
@@ -177,7 +232,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
       plan: _draft.plan,
       competitors: _draft.roster,
     );
-    if (started == null || !mounted) return;
+    if (started == null || !mounted || _backgrounded) return;
     if (!previouslyOpen && camera.isOpen) await _refreshCamera();
     if (_recordAtStart && !camera.recording) {
       if (!camera.isOpen) await _openCamera();
@@ -198,14 +253,19 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     if (mounted) setState(() => _preference = value);
   }
 
+  Future<void> _saveVideo() async {
+    await controller.finishVideo(
+      related: _related,
+      playerId: _videoPlayer,
+      bottleId: _videoBottle,
+    );
+    _recordTime.stop();
+    _saveFailed = false;
+  }
+
   Future<void> _toggleRecord() async {
     if (camera.recording) {
-      await controller.finishVideo(
-        related: _related,
-        playerId: _videoPlayer,
-        bottleId: _videoBottle,
-      );
-      _recordTime.stop();
+      await _saveVideo();
       if (mounted) {
         message(
           context,
@@ -289,16 +349,28 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([controller, controller.previewFrames]),
+    listenable: controller,
     builder: (context, _) {
       final active = controller.session;
       final locked = _busy || active != null || camera.recording;
       final settings = camera.actualSettings;
-      final recent = active == null
-          ? const <FlipRecord>[]
-          : controller.data.records.where((r) => r.sessionId == active.id);
-      final stats = FlipStats.from(recent);
-      final recordedSession = _related?.id ?? active?.id;
+      final rows = controller.data.records;
+      final sessionId = active?.id;
+      if (!identical(rows, _sourceRows) || sessionId != _statsSession) {
+        _sourceRows = rows;
+        _statsSession = sessionId;
+        _recent = sessionId == null
+            ? const []
+            : rows
+                  .where((record) => record.sessionId == sessionId)
+                  .toList(growable: false);
+        _stats = FlipStats.from(_recent);
+      }
+      final recent = _recent;
+      final stats = _stats;
+      final recordedSession = camera.recording
+          ? (_related?.id ?? sessionId)
+          : null;
       _recordingStats = recordedSession == null
           ? null
           : _overlayText(
@@ -324,11 +396,13 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
             context.t('保存せずに録画を終了します。', 'End recording without saving.'),
           );
           if (!mounted || !confirmed) return;
-          await _close();
-          if (context.mounted) {
-            setState(() => _leave = true);
-            Navigator.pop(context);
-          }
+          await _run(() async {
+            await _close(discard: true);
+            if (context.mounted) {
+              setState(() => _leave = true);
+              Navigator.pop(context);
+            }
+          });
         },
         child: Scaffold(
           appBar: AppBar(
@@ -344,6 +418,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                   children: [
                     SectionHeading(context.t('計測セッション', 'Measurement session')),
                     DropdownButtonFormField<String>(
+                      isExpanded: true,
                       initialValue: _player,
                       decoration: InputDecoration(
                         labelText: context.t('ユーザー', 'Player'),
@@ -364,6 +439,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                           : (value) => setState(() => _player = value),
                     ),
                     DropdownButtonFormField<String>(
+                      isExpanded: true,
                       initialValue: _bottle,
                       decoration: InputDecoration(
                         labelText: context.t('ボトル', 'Bottle'),
@@ -454,7 +530,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                             onPressed: _busy
                                 ? null
                                 : (controller.manuallyPaused
-                                      ? controller.resume
+                                      ? () => _run(_resume)
                                       : controller.pause),
                             child: Text(
                               controller.manuallyPaused
@@ -621,6 +697,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                       ),
                       if (_cameraId == null)
                         DropdownButtonFormField<String>(
+                          isExpanded: true,
                           initialValue: _facing,
                           decoration: InputDecoration(
                             labelText: context.t(
@@ -659,6 +736,37 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                               : context.t('カメラを開く', 'Open camera'),
                         ),
                       ),
+                      if (_saveFailed)
+                        Text(
+                          context.t(
+                            '録画の自動保存を完了できませんでした。動画またはライブラリを確認してください。',
+                            'Could not finish saving automatically. Check the recording or the video library.',
+                          ),
+                        ),
+                      if (camera.hasPendingVideo && !camera.isOpen)
+                        Wrap(
+                          children: [
+                            FilledButton(
+                              onPressed: _busy
+                                  ? null
+                                  : () => _run(_toggleRecord),
+                              child: Text(
+                                context.t('録画を再保存', 'Retry saving video'),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: _busy
+                                  ? null
+                                  : () => _run(camera.downloadPendingVideo),
+                              child: Text(
+                                context.t(
+                                  '録画を直接ファイルに保存',
+                                  'Download the stopped recording',
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       if (camera.isOpen) ...[
                         AspectRatio(
                           aspectRatio:
@@ -676,73 +784,80 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                                     color: Colors.black,
                                     child: HtmlElementView.fromTagName(
                                       key: ValueKey(_previewGeneration),
-                                      tagName: 'video',
+                                      tagName: 'div',
                                       onElementCreated: camera.attachPreview,
                                     ),
                                   ),
                                 ),
-                                if (_tracking && controller.targets.isNotEmpty)
+                                if (_tracking)
                                   Positioned.fill(
                                     child: IgnorePointer(
-                                      child: CustomPaint(
-                                        painter: _TrackingBoxes(
-                                          controller.targets,
+                                      child: ListenableBuilder(
+                                        listenable: controller.previewFrames,
+                                        builder: (_, _) => CustomPaint(
+                                          painter: _TrackingBoxes(
+                                            controller.targets,
+                                          ),
                                         ),
                                       ),
                                     ),
                                   ),
-                                if (_tracking)
-                                  Positioned(
-                                    left: 8,
-                                    bottom: 8,
-                                    right: 8,
-                                    child: Wrap(
-                                      spacing: 6,
-                                      runSpacing: 6,
-                                      children: [
-                                        for (final (i, target)
-                                            in controller.targets.indexed)
-                                          ActionChip(
-                                            label: Text(
-                                              context.t('追跡候補 $i', 'Target $i'),
-                                            ),
-                                            onPressed: () =>
-                                                controller.selectTarget(target),
-                                          ),
-                                      ],
-                                    ),
+                                Positioned(
+                                  left: 8,
+                                  right: 8,
+                                  top: 8,
+                                  child: Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    children: [
+                                      if (camera.recording)
+                                        StatusPill(
+                                          camera.recordingActive
+                                              ? '${context.t('録画中', 'REC')} ${_recordTime.elapsed.inSeconds} s'
+                                              : context.t(
+                                                  '保存できます',
+                                                  'Ready to save',
+                                                ),
+                                          color: attemptsColor,
+                                          icon: Icons.fiber_manual_record,
+                                        ),
+                                      if (_statistics && active != null)
+                                        StatusPill(
+                                          _overlayText(context, stats),
+                                          color: uprightColor,
+                                        ),
+                                    ],
                                   ),
-                                if (camera.recording)
-                                  Positioned(
-                                    top: 8,
-                                    left: 8,
-                                    child: StatusPill(
-                                      camera.recordingActive
-                                          ? '${context.t('録画中', 'REC')} ${_recordTime.elapsed.inSeconds} s'
-                                          : context.t(
-                                              '保存できます',
-                                              'Ready to save',
-                                            ),
-                                      color: attemptsColor,
-                                      icon: Icons.fiber_manual_record,
-                                    ),
-                                  ),
-                                if (_statistics && active != null)
-                                  Positioned(
-                                    right: 8,
-                                    top: 8,
-                                    child: StatusPill(
-                                      _overlayText(context, stats),
-                                      color: uprightColor,
-                                    ),
-                                  ),
+                                ),
                               ],
                             ),
                           ),
                         ),
+                        if (_tracking)
+                          ListenableBuilder(
+                            listenable: controller.previewFrames,
+                            builder: (_, _) => Wrap(
+                              spacing: 6,
+                              children: [
+                                for (final (i, target)
+                                    in controller.targets.indexed)
+                                  ActionChip(
+                                    label: Text(
+                                      context.t(
+                                        '追跡候補 ${i + 1}',
+                                        'Target ${i + 1}',
+                                      ),
+                                    ),
+                                    onPressed: () =>
+                                        controller.selectTarget(target),
+                                  ),
+                              ],
+                            ),
+                          ),
                         _cameraInformation(context, settings),
                         if (quality.isNotEmpty)
                           DropdownButtonFormField<CameraQuality>(
+                            isExpanded: true,
                             decoration: InputDecoration(
                               labelText: context.t(
                                 '解像度とFPSの候補',
@@ -791,6 +906,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                         if (camera.supportsVideo &&
                             camera.videoTypes.isNotEmpty) ...[
                           DropdownButtonFormField<String>(
+                            isExpanded: true,
                             initialValue: _format,
                             decoration: InputDecoration(
                               labelText: context.t('動画形式', 'Video format'),

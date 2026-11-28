@@ -1,14 +1,15 @@
 const { spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
-const { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } = require("node:fs");
 const { createServer } = require("node:http");
-const { dirname, join, relative, resolve, sep } = require("node:path");
+const { dirname, extname, join, relative, resolve, sep } = require("node:path");
 
 const dart = process.argv[2];
 const chrome = process.argv[3] || "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const root = resolve(__dirname, "..");
 const optionalVideo = process.env.BOTTLEFLIP_TEST_VIDEO;
-const legacySchema = process.env.BOTTLEFLIP_TEST_IDB === '3' ? 3 : 1;
+const requestedSchema = Number(process.env.BOTTLEFLIP_TEST_IDB || 1);
+const legacySchema = [1, 3, 4].includes(requestedSchema) ? requestedSchema : 1;
 const entry = String.raw`
 import 'dart:js_interop';
 import 'package:web/web.dart' as web;
@@ -19,11 +20,11 @@ import '../../test/support/vision_browser.dart';
 Future<void> main() async {
   var result = 'PASS: IndexedDB migration, legacy writer rejection, undo, camera quality, local recording and the shipped model on photos';
   try {
-    final legacy = Uri.base.queryParameters['db'] == '3' ? 3 : 1;
+    final legacy = int.parse(Uri.base.queryParameters['db'] ?? '1');
     await verifyIndexedDbUpgrade(legacy);
-    await verifyBrowserCapture();
+    final videoFormat = await verifyBrowserCapture();
     final recognized = await verifyBrowserVision();
-    result = '$result (schema $legacy, $recognized/2 photos)';
+    result = '$result (schema $legacy, $recognized/2 photos, $videoFormat)';
     if (Uri.base.queryParameters['video'] == '1') {
       result = result + '\n' + await reviewPublicFlipVideo();
     }
@@ -54,7 +55,7 @@ async function run() {
     await runInChrome(scratch, env, readFileSync(bundle));
   } finally {
     if (dirname(realpathSync(scratch)) === realpathSync(base)) {
-      rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+      rmSync(scratch, { recursive: true, force: true, maxRetries: 15, retryDelay: 300 });
     }
   }
 }
@@ -64,6 +65,8 @@ async function runInChrome(scratch, env, bundle) {
   const result = new Promise(resolve => { complete = resolve; });
   const assets = new Map([
     ['/bottle-detector.js', ['web/bottle-detector.js', 'text/javascript']],
+    ['/bottle-inference-worker.js', ['web/bottle-inference-worker.js', 'text/javascript']],
+    ['/bottle-inference-frame.html', ['web/bottle-inference-frame.html', 'text/html']],
     ['/vision/vision_bundle.mjs', ['web/vision/vision_bundle.mjs', 'text/javascript']],
     ['/vision/wasm/vision_wasm_internal.js', ['web/vision/wasm/vision_wasm_internal.js', 'text/javascript']],
     ['/vision/wasm/vision_wasm_internal.wasm', ['web/vision/wasm/vision_wasm_internal.wasm', 'application/wasm']],
@@ -71,9 +74,17 @@ async function runInChrome(scratch, env, bundle) {
     ...['pet-photo-one.jpg', 'pet-photo-two.jpg'].map(name => ['/' + name, ['test/support/' + name, 'image/jpeg']]),
   ]);
   if (optionalVideo) {
-    const chosen = resolve(root, optionalVideo);
-    if (!chosen.startsWith(root + sep)) throw Error('The reference video must be inside the project');
-    assets.set('/public-flip.webm', [relative(root, chosen), 'video/webm']);
+    const chosen = realpathSync(resolve(root, optionalVideo));
+    const type = new Map([['.webm', 'video/webm'], ['.mp4', 'video/mp4']])
+      .get(extname(chosen).toLowerCase());
+    if (!chosen.startsWith(realpathSync(root) + sep) || !type) {
+      throw Error('Choose a WebM or MP4 evaluation clip inside the project');
+    }
+    const info = statSync(chosen);
+    if (!info.isFile() || info.size > 32 * 1024 * 1024) {
+      throw Error('Use one short evaluation clip up to 32 MiB');
+    }
+    assets.set('/evaluation-clip', [relative(root, chosen), type]);
   }
   const server = createServer((request, response) => {
     if (new URL(request.url, 'http://localhost').pathname === '/' && request.method === 'GET') {
@@ -87,20 +98,48 @@ async function runInChrome(scratch, env, bundle) {
     } else if (request.url === "/fixture.js" && request.method === "GET") {
       response.setHeader("Content-Type", "text/javascript");
       response.end(`
-        let denied = false, blockVideo = false;
+        let denied = false, blockVideo = false, blockParts = false, held;
+        window.holdTestCamera = () => { held = {}; };
+        window.testCameraWaiting = () => Boolean(held?.release);
+        window.releaseTestCamera = () => held?.release?.();
+        window.testLateCameraReleased = () =>
+          held?.stream?.getTracks().every(track => track.readyState === 'ended') ?? false;
         window.audioRequests = 0;
         window.denyTestCamera = value => denied = value;
         window.blockTestVideoStorage = value => blockVideo = value;
+        window.blockTestPartStorage = value => blockParts = value;
         const media = navigator.mediaDevices;
         const get = media.getUserMedia.bind(media);
+        let cameraStream, microphoneStream;
+        window.disconnectFixtureCamera = () => {
+          const track = cameraStream.getVideoTracks()[0];
+          track.stop();
+          track.dispatchEvent(new Event('ended'));
+        };
+        window.fixtureMicrophoneReleased = () =>
+          microphoneStream?.getAudioTracks().every(track => track.readyState === 'ended') ?? false;
         media.getUserMedia = constraints => {
           if (constraints.audio) window.audioRequests++;
           if (denied) return Promise.reject(new DOMException('Test denied camera access', 'NotAllowedError'));
-          return get(constraints);
+          if (held && !held.release) {
+            const request = held;
+            return new Promise((resolve, reject) => {
+              request.release = () => get(constraints).then(stream => {
+                request.stream = stream;
+                resolve(stream);
+              }, reject);
+            });
+          }
+          return get(constraints).then(stream => {
+            if (constraints.video) cameraStream = stream;
+            if (constraints.audio) microphoneStream = stream;
+            return stream;
+          });
         };
         const add = IDBObjectStore.prototype.add;
         IDBObjectStore.prototype.add = function(...args) {
-          if (blockVideo && this.name === 'recordings') {
+          if ((blockVideo && this.name === 'recordings') ||
+              (blockParts && this.name === 'recordingParts')) {
             throw new DOMException('Injected camera storage failure', 'QuotaExceededError');
           }
           return add.apply(this, args);
@@ -142,10 +181,20 @@ async function runInChrome(scratch, env, bundle) {
     console.log(message);
   } finally {
     clearTimeout(timer);
-    browser.kill();
+    // Let Chrome flush IndexedDB and release profile files on Windows.
+    try {
+      const portFile = join(scratch, 'browser', 'DevToolsActivePort');
+      const [port, endpoint] = readFileSync(portFile, 'utf8').trim().split(/\r?\n/);
+      const socket = new WebSocket('ws://127.0.0.1:' + Number(port) + endpoint);
+      await once(socket, 'open', {signal: AbortSignal.timeout(3000)});
+      socket.send(JSON.stringify({id: 1, method: 'Browser.close'}));
+    } catch { browser.kill(); }
+    const fallback = setTimeout(() => browser.kill(), 5000);
+    fallback.unref();
     server.closeAllConnections();
     server.close();
     await exited;
+    clearTimeout(fallback);
   }
 }
 

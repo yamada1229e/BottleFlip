@@ -4,6 +4,8 @@ import 'dart:math' as math;
 
 import 'package:web/web.dart' as web;
 
+import '../domain/photo_file.dart';
+
 const supportsBottlePhotos = true;
 
 Future<String?> pickBottlePhoto() async {
@@ -28,6 +30,10 @@ Future<String?> pickBottlePhoto() async {
         file.size <= 0 ||
         file.size > 4 * 1024 * 1024) {
       throw const FormatException('Invalid photo type or size');
+    }
+    final bytes = (await file.arrayBuffer().toDart).toDart.asUint8List();
+    if (!validBottlePhotoFile(file.type, bytes)) {
+      throw const FormatException('Unsupported photo header or dimensions');
     }
     final url = web.URL.createObjectURL(file);
     final img = web.HTMLImageElement();

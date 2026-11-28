@@ -63,9 +63,21 @@ class CameraOptions {
 }
 
 class CameraFrame {
-  const CameraFrame(this.width, this.height, this.rgba, this.ms);
+  const CameraFrame(this.width, this.height, this.rgba, this.ms, {this.detail});
   final int width, height, ms;
   final Uint8List rgba;
+  final CameraDetail? detail;
+}
+
+/// A same-frame crop in normalized full-image coordinates, preserving aspect ratio.
+class CameraDetail {
+  const CameraDetail(this.region, this.frame);
+  final OverlayBox region;
+  final CameraFrame frame;
+}
+
+abstract interface class RegionCamera {
+  CameraFrame? frameNear(int ms, OverlayBox region);
 }
 
 class VideoEntry {
@@ -177,7 +189,10 @@ abstract interface class CameraPort {
   Future<List<CameraChoice>> devices();
   Future<bool> cameraPermissionGranted();
   Future<void> open(CameraOptions options);
-  Future<void> close();
+
+  /// Releases live tracks and keeps a stopped recording available for saving.
+  Future<void> suspend();
+  Future<void> close({bool discardRecording = false});
   Future<void> setQuality(CameraQuality? quality);
   Future<void> zoom(double value);
   Future<String?> scanBarcode();

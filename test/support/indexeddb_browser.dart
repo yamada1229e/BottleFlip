@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:js_interop';
 
 import 'package:bottleflip/domain/models.dart';
 import 'package:bottleflip/services/platform_web.dart' show openLocalDatabase;
 import 'package:bottleflip/services/snapshot.dart';
 import 'package:bottleflip/services/storage.dart';
+import 'package:bottleflip/services/capture_ports.dart';
+import 'package:bottleflip/services/video_web.dart';
 import 'package:web/web.dart' as web;
 
 Future<web.IDBDatabase> openLegacy([String? snapshot, int version = 1]) {
@@ -20,9 +23,22 @@ Future<web.IDBDatabase> openLegacy([String? snapshot, int version = 1]) {
     final db = request.result as web.IDBDatabase;
     db.createObjectStore('snapshots').put(snapshot.toJS, 'data'.toJS);
     if (version >= 3) {
-      db
-          .createObjectStore('recordings')
-          .put('existing'.toJS, 'legacy-file'.toJS);
+      final store = db.createObjectStore('recordings');
+      store.put('existing'.toJS, 'legacy-file'.toJS);
+      final entry = VideoEntry(
+        id: 'saved-video',
+        created: DateTime.utc(2026),
+        durationMs: 1000,
+        mime: 'video/webm',
+        size: 3,
+      );
+      store.put(
+        {
+          'info': jsonEncode(entry.toJson()),
+          'blob': web.Blob(<JSAny>['abc'.toJS].toJS),
+        }.jsify(),
+        entry.id.toJS,
+      );
     }
   }).toJS;
   request.onsuccess = ((web.Event _) {
@@ -93,8 +109,23 @@ Future<void> verifyIndexedDbUpgrade([int previousVersion = 1]) async {
       store.loadPrevious().players.single.id == 'previous',
       'Undo snapshot was lost',
     );
-    if (previousVersion >= 3) await _checkOldVideoStore();
-    for (final legacyVersion in [1, 2, 3]) {
+    if (previousVersion >= 3) {
+      await _checkOldVideoStore();
+      final library = createVideoLibrary();
+      final entry = (await library.list()).single;
+      check(
+        entry.id == 'saved-video' && entry.size == 3,
+        'Existing recording absent from the new index',
+      );
+      final media = await library.play(entry.id);
+      check(
+        media.url.startsWith('blob:'),
+        'Existing recording did not survive upgrade',
+      );
+      media.release();
+      await library.delete(entry.id);
+    }
+    for (final legacyVersion in [1, 2, 3, 4]) {
       try {
         final reopened = await openLegacy(null, legacyVersion);
         reopened.close();

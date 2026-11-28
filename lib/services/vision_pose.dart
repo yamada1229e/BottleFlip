@@ -5,6 +5,32 @@ import 'capture_ports.dart';
 
 typedef BottlePose = ({double? neckX, double? neckY, double axisY});
 
+BottlePose? trackedBottlePose(
+  CameraFrame frame,
+  int x0,
+  int y0,
+  int x1,
+  int y1,
+) {
+  final detail = frame.detail;
+  if (detail != null && detail.frame.ms == frame.ms) {
+    final r = detail.region, crop = detail.frame;
+    final l = ((x0 / frame.width - r.x) * crop.width / r.width).floor();
+    final t = ((y0 / frame.height - r.y) * crop.height / r.height).floor();
+    final right = ((x1 / frame.width - r.x) * crop.width / r.width).ceil();
+    final bottom = ((y1 / frame.height - r.y) * crop.height / r.height).ceil();
+    final margin = math.max(3, math.min(right - l, bottom - t) ~/ 6);
+    if (l >= margin &&
+        t >= margin &&
+        right + margin <= crop.width &&
+        bottom + margin <= crop.height) {
+      final fine = bottlePose(crop, l, t, right, bottom);
+      if (fine != null) return fine;
+    }
+  }
+  return bottlePose(frame, x0, y0, x1, y1);
+}
+
 /// Estimates the principal axis and the narrower end of a bottle silhouette
 /// against the border of the detector's box. Ambiguous ends remain unknown.
 BottlePose? bottlePose(CameraFrame frame, int x0, int y0, int x1, int y1) {
@@ -39,20 +65,48 @@ BottlePose? bottlePose(CameraFrame frame, int x0, int y0, int x1, int y1) {
     final last = channel.length - 1;
     return sum + channel[(last * .8).round()] - channel[(last * .2).round()];
   });
-  if (spread > 190) return null;
   final threshold = math.max(42, (spread * 1.15).round());
   final mask = Uint8List(cols * rows);
-  for (var y = 0; y < rows; y++) {
-    for (var x = 0; x < cols; x++) {
-      final pixel = offset(x, y);
-      final diff =
-          (frame.rgba[pixel] - rgb[0]).abs() +
-          (frame.rgba[pixel + 1] - rgb[1]).abs() +
-          (frame.rgba[pixel + 2] - rgb[2]).abs();
-      if (diff > threshold) mask[y * cols + x] = 1;
+  // A two-tone wall/table can have a very wide overall colour distribution.
+  // In that case use matching background samples on opposite sides of each
+  // scan line. Reject texture, disagreement and incomplete silhouettes.
+  if (spread > 190) {
+    final vertical = y1 - y0 >= x1 - x0;
+    final lines = vertical ? rows : cols;
+    final cross = vertical ? cols : rows;
+    var supported = 0;
+    for (var row = 0; row < lines; row++) {
+      int at(int col) => vertical ? offset(col, row) : offset(row, col);
+      final a = at(0), b = at(cross - 1);
+      final a2 = at(1), b2 = at(cross - 2);
+      int distance(int p, int q) =>
+          (frame.rgba[p] - frame.rgba[q]).abs() +
+          (frame.rgba[p + 1] - frame.rgba[q + 1]).abs() +
+          (frame.rgba[p + 2] - frame.rgba[q + 2]).abs();
+      if (distance(a, b) > 72 || distance(a, a2) > 40 || distance(b, b2) > 40) {
+        continue;
+      }
+      supported++;
+      for (var col = 2; col < cross - 2; col++) {
+        final p = at(col);
+        if (distance(p, a) > 70 && distance(p, b) > 70) {
+          mask[vertical ? row * cols + col : col * cols + row] = 1;
+        }
+      }
+    }
+    if (supported < lines * .85) return null;
+  } else {
+    for (var y = 0; y < rows; y++) {
+      for (var x = 0; x < cols; x++) {
+        final pixel = offset(x, y);
+        final diff =
+            (frame.rgba[pixel] - rgb[0]).abs() +
+            (frame.rgba[pixel + 1] - rgb[1]).abs() +
+            (frame.rgba[pixel + 2] - rgb[2]).abs();
+        if (diff > threshold) mask[y * cols + x] = 1;
+      }
     }
   }
-
   var component = <int>[];
   for (var seed = 0; seed < mask.length; seed++) {
     if (mask[seed] == 0) continue;
@@ -100,17 +154,17 @@ BottlePose? bottlePose(CameraFrame frame, int x0, int y0, int x1, int y1) {
   final separation = math.sqrt((xx - yy) * (xx - yy) + 4 * xy * xy);
   if (separation < (xx + yy) * .30) return null;
 
-  final projection = <(double, double)>[];
   var lo = double.infinity, hi = -double.infinity;
   for (final p in component) {
     final dx = p % cols - cx, dy = p ~/ cols - cy;
     final along = dx * ax + dy * ay;
     lo = math.min(lo, along);
     hi = math.max(hi, along);
-    projection.add((along, dy * ax - dx * ay));
   }
   final endA = <double>[], endB = <double>[];
-  for (final (along, across) in projection) {
+  for (final p in component) {
+    final dx = p % cols - cx, dy = p ~/ cols - cy;
+    final along = dx * ax + dy * ay, across = dy * ax - dx * ay;
     final normalized = (along - lo) / (hi - lo);
     if (normalized >= .05 && normalized <= .25) endA.add(across);
     if (normalized >= .75 && normalized <= .95) endB.add(across);

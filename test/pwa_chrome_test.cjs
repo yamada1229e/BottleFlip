@@ -89,18 +89,22 @@ async function run() {
   assert.equal(parsed.version, 2, "Run the full SHA-256 release verification first");
   const cached = new Set(parsed.entries.map(entry => entry.url));
   for (const asset of ["bottle-detector.js", "pwa-controls.js", "vision/vision_bundle.mjs",
-    "vision/efficientdet_lite0.tflite", "vision/wasm/vision_wasm_internal.js",
+    "bottle-inference-worker.js", "bottle-inference-frame.html", "vision/efficientdet_lite0.tflite", "vision/wasm/vision_wasm_internal.js",
     "vision/wasm/vision_wasm_internal.wasm"]) {
     assert.ok(cached.has(asset), "Asset is missing from the offline manifest: " + asset);
   }
 
-  let online = true, secondBuild = false;
+  let online = true, secondBuild = false, failNextUpdate = false, blockBootstrap = true;
+  const paths = [];
   mkdirSync(base, {recursive: true});
   const scratch = mkdtempSync(join(base, "pwa-regression-"));
   const server = createServer((request, response) => {
     if (!online) return response.writeHead(503).end();
     try {
       const path = new URL(request.url, "http://localhost").pathname;
+      paths.push(path);
+      if (blockBootstrap && path === "/flutter_bootstrap.js") return response.writeHead(503).end();
+      if (failNextUpdate && path === "/index.html") return response.writeHead(503).end();
       const file = resolve(build, "." + (path === "/" ? "/index.html" : path));
       if (!file.startsWith(build + sep)) return response.writeHead(403).end();
       response.setHeader("Content-Type", mimeTypes.get(extname(file)) || "application/octet-stream");
@@ -145,15 +149,44 @@ async function run() {
       };
       const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
       window.cameraRequests = [];
+      window.inferenceWorkers = {started: 0, released: 0};
+      const BrowserWorker = window.Worker;
+      window.Worker = class extends BrowserWorker {
+        constructor(url, options) {
+          super(url, options);
+          this.isBottleWorker = String(url).endsWith('/bottle-inference-worker.js');
+          if (this.isBottleWorker) window.inferenceWorkers.started++;
+        }
+        terminate() {
+          if (this.isBottleWorker) window.inferenceWorkers.released++;
+          return super.terminate();
+        }
+      };
       navigator.mediaDevices.getUserMedia = async spec => {
         const stream = await original(spec);
         window.cameraRequests.push({spec, stream});
         return stream;
       };
     `});
-    await send("Page.reload");
+    await waitUntil(() => evaluate("document.querySelector('#startup-retry')?.hidden === false"),
+      "An unavailable Flutter engine did not expose manual retry");
+    const startupOrigin = await evaluate("performance.timeOrigin");
+    await pause(300);
+    assert.equal(await evaluate("performance.timeOrigin"), startupOrigin, "Splash reloaded without user action");
+    blockBootstrap = false;
+    await evaluate("document.querySelector('#startup-retry').click()");
     const ready = () => evaluate("Boolean(document.querySelector('flutter-view')) && !document.querySelector('#bottleflip-splash') && Boolean(navigator.serviceWorker.controller)");
     await waitUntil(ready, "Flutter, splash removal or service worker failed");
+    assert.ok(paths.every(path => !path.startsWith("/vision/") && !path.includes("bottle-inference")),
+      "Home started an unnecessary AI download");
+    const shell = await evaluate(`(async () => {
+      const names = await caches.keys();
+      const key = names.find(name => name.startsWith("bottleflip:"));
+      const paths = (await (await caches.open(key)).keys()).map(request => new URL(request.url).pathname);
+      return paths.filter(path => path.startsWith("/canvaskit/"));
+    })()`);
+    assert.equal(shell.length, 2, "Offline home must cache one engine and its loader");
+    assert.equal(await evaluate("window.inferenceWorkers.started"), 0, "Home initialized inference");
     const appManifest = await evaluate("fetch('manifest.json').then(r => r.json())");
     assert.equal(appManifest.display, "standalone");
     assert.equal(appManifest.name, "BottleFlip");
@@ -163,7 +196,7 @@ async function run() {
     await clickLabel(devtools, "計測と録画");
     await clickLabel(devtools, "計測を開始");
     const readSession = async () => await evaluate(`new Promise((resolve, reject) => {
-      const request = indexedDB.open('bottleflip', 4);
+      const request = indexedDB.open('bottleflip');
       request.onerror = () => reject(request.error);
       request.onsuccess = () => {
         const db = request.result;
@@ -188,12 +221,34 @@ async function run() {
     assert.equal(settings.requested.frameRate.ideal, 60);
     const before = await evaluate("window.sessionCookie = String(performance.timeOrigin)");
     secondBuild = true;
+    failNextUpdate = true;
+    await evaluate("window.bottleFlipCheckUpdate(true)");
+    await waitUntil(() => evaluate("window.bottleFlipPwaState().offlineIssue"), "Failed update was not reported");
+    assert.equal(await evaluate("window.sessionCookie"), before, "A failed update reloaded the app");
+    assert.equal((await readSession()).reason, null, "A failed update stopped measurement");
+    failNextUpdate = false;
     await evaluate("window.bottleFlipCheckUpdate(true)");
     await waitUntil(() => evaluate("window.bottleFlipPwaState().updateReady"), "PWA update was not detected");
     assert.equal(await evaluate("window.sessionCookie"), before, "PWA reloaded during measurement");
     assert.equal((await readSession()).reason, null, "PWA interrupted measurement");
     await clickLabel(devtools, "計測を終了");
     await waitUntil(async () => (await readSession())?.reason === "stopped", "Could not end the session");
+    const inferenceReleased = () => evaluate(`inferenceWorkers.started === inferenceWorkers.released &&
+      !document.querySelector('iframe[src*="bottle-inference-frame.html"]')`);
+    assert.equal(await inferenceReleased(), true, "The session retained its inference runtime");
+    let previous = session.id;
+    for (let i = 0; i < 2; i++) {
+      await clickLabel(devtools, "計測を開始");
+      const restarted = await waitUntil(async () => {
+        const value = await readSession();
+        return value?.id !== previous && value?.reason == null &&
+          value?.changes[0].mode === "camera" ? value : null;
+      }, "Could not restart the camera session");
+      previous = restarted.id;
+      await clickLabel(devtools, "計測を終了");
+      await waitUntil(async () => (await readSession())?.reason === "stopped", "Could not end repeated session");
+      assert.equal(await inferenceReleased(), true, "Repeated sessions retained inference");
+    }
     online = false;
     await send("Page.reload");
     await pause(300);
@@ -201,16 +256,28 @@ async function run() {
     assert.equal(await evaluate("window.bottleFlipPrepareDetector()"), true);
     assert.equal(outbound.filter(url => /^https?:/.test(url) && !url.startsWith(origin + "/")).length, 0,
       "The app requested a resource outside the test origin");
-    console.log("PASS: PWA manifest and offline model, camera-only auto session, update waiting during measurement");
+    console.log("PASS: lazy shell (one renderer, no AI requests), verified offline model, repeated camera-only sessions and release, failed update recovery and waiting update during measurement");
     console.log("Chrome test camera actual stream:", settings.actual.width, "×", settings.actual.height, "@", settings.actual.frameRate, "fps");
   } finally {
     socket?.close();
-    browser.kill();
+    // Close the browser normally so Chromium can flush its temporary databases.
+    try {
+      const [port, endpoint] = readFileSync(join(scratch, "DevToolsActivePort"), "utf8")
+        .trim().split(/\r?\n/);
+      const endpointSocket = new WebSocket("ws://127.0.0.1:" + Number(port) + endpoint);
+      await once(endpointSocket, "open", {signal: AbortSignal.timeout(3000)});
+      endpointSocket.send(JSON.stringify({id: 1, method: "Browser.close"}));
+    } catch {
+      browser.kill();
+    }
+    const stop = setTimeout(() => browser.kill(), 5000);
+    stop.unref();
     server.closeAllConnections();
     server.close();
     await exited;
+    clearTimeout(stop);
     if (dirname(realpathSync(scratch)) === realpathSync(base)) {
-      rmSync(scratch, {recursive:true, force:true, maxRetries:3});
+      rmSync(scratch, {recursive:true, force:true, maxRetries:15, retryDelay:300});
     }
   }
 }

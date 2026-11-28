@@ -101,6 +101,8 @@ class FlipController extends ChangeNotifier {
   int? _lastSampleAt, _lastDeviceTime, _lastFrameAt;
   int _armAfter = 0, _lastJudgmentEnd = -1000;
   bool _modelReady = false, _modelLoading = false;
+  Future<void>? _preparingModel;
+  int _modelEpoch = 0;
   int? _lastBattery;
   bool _manuallyPaused = false, _startingSession = false;
   CaptureIssue? _cameraProblem;

@@ -184,6 +184,7 @@ class _InsightsPanelState extends State<InsightsPanel> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               DropdownButtonFormField<AnalysisDimension>(
+                isExpanded: true,
                 initialValue: _dimension,
                 decoration: InputDecoration(
                   labelText: context.t('内訳', 'Break down by'),

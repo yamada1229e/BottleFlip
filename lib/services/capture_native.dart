@@ -50,7 +50,9 @@ class _NativeCamera implements CameraPort {
   @override
   Future<void> open(CameraOptions options) async => throw _error;
   @override
-  Future<void> close() async {}
+  Future<void> suspend() async {}
+  @override
+  Future<void> close({bool discardRecording = false}) async {}
   @override
   Future<void> setQuality(CameraQuality? quality) async => throw _error;
   @override
