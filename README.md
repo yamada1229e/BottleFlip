@@ -28,21 +28,25 @@
 
 ## Web 版の起動とオフライン
 
-インストール済み Flutter SDK、Python 3.11 以降、Node.js 22 以降、Chrome を使用します。ロック済みの依存関係を取得した環境で次を実行します。
+インストール済み Flutter SDK、Python 3.12 以降、Node.js 22 以降、Chrome を使用します。ロック済みの依存関係を取得した環境で次を実行します。
 
 ```powershell
-flutter build web --no-pub --no-web-resources-cdn --web-content-hash
-python -B tool/prepare_web_release.py
-python -B tool/prepare_web_release.py --check
-python -B tool/verify_vision_assets.py build/web
-python -m http.server 8642 --bind 127.0.0.1 --directory build/web
+flutter build web --no-pub --no-web-resources-cdn --web-content-hash --output build/web-raw
+python -B tool/prepare_web_release.py build/web-raw --publish-dir build/web-publish
+python -B tool/prepare_web_release.py build/web-publish --check
+python -B tool/verify_vision_assets.py build/web-publish
+python -m http.server 8642 --bind 127.0.0.1 --directory build/web-publish
 ```
 
 準備ツールが起動スクリプトの参照先の不一致を報告した場合は、空の出力先を `--output build/web-fresh` で指定して再ビルドします。後続コマンドのパスもその出力先に合わせます。Chrome から `http://127.0.0.1:8642` を開きます。スマートフォンでのカメラやPWAの検証には、端末からアクセスできる HTTPS の検証先を使います。初回はオンラインで開き、設定の「オフライン準備」を確認します。オフラインでAIと追加フォントを使うには、同じ設定で追加資産を準備します。更新の準備ができたら、記録や録画を保存してから BottleFlip のタブやPWAウィンドウをすべて閉じ、開き直します。 [Flutter Web 配信ガイド](https://docs.flutter.dev/deployment/web)
 
+Webの検証配信には専用HTTPSオリジンを使い、`build/web-publish` の内容と対応するHTTPヘッダーを一緒に検証します。ヘッダー定義の `common` を全パス、`documents` と `workers` のCSPを該当ファイルに適用してください。アプリの入り口URLにも `index.html` のCSPを付けます。古いFlutter Service Workerの解除用スクリプトも配布目録に含まれます。 [HTTPヘッダー](tool/web_response_headers.json)
+
 ## データとプライバシー
 
 JSON v1・v2・v3 のバックアップを読み込めます。復元では保存直前のデータを1世代保持し、取り消しができます。旧データや動画を引き継ぐには旧版と同じオリジンで開きます。IndexedDB の移行後は古いアプリの書き込みを拒否します。
+
+プレイヤー削除では対戦成績を残して氏名と登録IDを匿名化し、復元前の1世代にも反映します。個人の目標・予定・表示設定を除き、計測は未割り当てになります。過去に端末外へ保存したJSONと動画、共有先のコピーは各保存先で管理してください。
 
 動画ファイルは動画ライブラリから個別に保存します。JSON バックアップには計測記録と設定が含まれます。サイトデータの消去やブラウザの保存領域の整理は、記録と動画の両方に影響します。
 
@@ -55,13 +59,20 @@ flutter analyze --no-pub
 flutter test --no-pub
 node --test test/web_cache_test.cjs test/vision_worker_test.cjs
 node test/indexeddb_chrome_test.cjs "<Dart SDK の実行ファイル>"
-node test/pwa_chrome_test.cjs build/web
-node tool/check_mobile_layout.cjs build/web
+node test/pwa_chrome_test.cjs build/web-publish
+node tool/check_mobile_layout.cjs build/web-publish
 python -B tool/verify_gradle_wrapper.py
 python -B tool/verify_vision_assets.py
 ```
 
-依存と固定配布資産の検査、静的解析、テスト、Webビルドを実行するローカルのCI定義を用意しています。 [GitHub Actions 設定](.github/workflows/verify.yml)
+依存と固定配布資産の検査、静的解析、テスト、Webビルドを実行するCI定義を用意しています。自分でコミットする際にも `git -c core.hooksPath=.githooks commit` でステージの検査を使えます。初期コミットの著者・コミッターメールは履歴の共有先から見えるため、ソース共有時はリポジトリの公開範囲とアクセス権を確認してください。 [GitHub Actions 設定](.github/workflows/verify.yml)
+
+Androidの依存確認・リリース検証では、Gradle 9.9.2、JDK 17以上、Android API 36を用意し、Flutter同梱ビルドにもKotlin 2.4.21を指定する初期化スクリプトを渡します。開発用のGradleキャッシュは信頼できるビルドごとに分けます。 [Gradle初期化スクリプト](tool/android_kotlin.init.gradle)
+
+```powershell
+$kotlinInit = (Resolve-Path tool/android_kotlin.init.gradle).Path
+.\android\gradlew.bat --project-dir android --init-script $kotlinInit --no-build-cache :gradle:dependencies --configuration runtimeClasspath
+```
 
 MediaPipe Tasks Vision のライセンスと、起動用日本語フォントの再生成に用いた元書体のライセンスを同梱します。 [MediaPipe](web/vision/LICENSE-mediapipe.txt) · [Noto Sans CJK](assets/fonts/OFL-Noto-CJK.txt)
 

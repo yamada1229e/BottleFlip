@@ -5,11 +5,18 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const {pause, connect, waitUntil, clickLabel} = require('../test/support/chrome_cdp.cjs');
+const {latestSession} = require('../test/support/browser_snapshot.cjs');
 const project = path.resolve(__dirname, '..');
 const build = path.resolve(project, process.argv[2] || 'build/web');
 if (!build.startsWith(path.join(project, 'build') + path.sep)) throw Error('Use project build output');
 const scratchBase = path.join(project, '.dart_tool');
 const hold = Number(process.env.BOTTLEFLIP_PROFILE_SECONDS || 4);
+const backupPath = process.env.BOTTLEFLIP_PROFILE_BACKUP;
+const backupFile = backupPath ? fs.realpathSync(path.resolve(project, backupPath)) : null;
+if (backupFile && (!backupFile.startsWith(fs.realpathSync(scratchBase) + path.sep) ||
+    fs.statSync(backupFile).size > 48 * 1024 * 1024)) {
+  throw Error('Choose a synthetic backup of at most 48 MiB inside .dart_tool');
+}
 const soak = process.env.BOTTLEFLIP_SOAK || '';
 if (soak && !['home-ai','preview-recording'].includes(soak)) throw Error('Unknown endurance mode');
 const soakStates = soak === 'home-ai' ? ['home','AI'] : soak === 'preview-recording' ? ['preview','AI+recording'] : [];
@@ -68,6 +75,13 @@ async function run() {
     await send('Page.addScriptToEvaluateOnNewDocument',{source:`
       window.deep=(s,r=document)=>[...r.querySelectorAll(s),...Array.from(r.querySelectorAll('*')).flatMap(n=>n.shadowRoot?deep(s,n.shadowRoot):[])];
       window.addEventListener('flutter-first-frame',()=>window.firstFrame=performance.now());
+      if (${Boolean(backupFile)}) {
+        const click = HTMLInputElement.prototype.click;
+        HTMLInputElement.prototype.click = function () {
+          if (this.type === 'file') this.setAttribute('data-profile-file', '');
+          else click.call(this);
+        };
+      }
       window.streamStats=[];window.recorders=[];
       const gum=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
       navigator.mediaDevices.getUserMedia=async c=>{const s=await gum(c);streamStats.push(new WeakRef(s));return s};
@@ -89,9 +103,9 @@ async function run() {
     console.log(JSON.stringify({build:path.basename(build),browser:version.Browser,firstFrameMs:Math.round(await evaluate('firstFrame')),serverBytesAtFirstFrame:homeBytes}));
     await evaluate("deep('flt-semantics-placeholder')[0]?.click()");
     await waitUntil(()=>evaluate("deep('flt-semantics').length"),'semantics');
-    async function sample(state) {
+    async function sample(state, interval = 1200) {
       const start = await browser.send('SystemInfo.getProcessInfo');
-      const t = Date.now(); await pause(1200);
+      const t = Date.now(); await pause(interval);
       const {processInfo} = await browser.send('SystemInfo.getProcessInfo');
       const dt=(Date.now()-t)/1000;
       const ids=processInfo.map(p=>Number(p.id)).filter(x=>Number.isSafeInteger(x)&&x>0);
@@ -147,6 +161,43 @@ async function run() {
       }
       throw Error('Missing button '+name);
     }
+    if (backupFile) {
+      await waitUntil(() => evaluate("Boolean(navigator.serviceWorker.controller)"), 'Offline shell');
+      await click('設定');
+      async function pickBackup() {
+        await click('JSONバックアップから復元');
+        const {root} = await send('DOM.getDocument');
+        const selector = {nodeId: root.nodeId, selector: 'input[data-profile-file]'};
+        const {nodeId} = await send('DOM.querySelector', selector);
+        if (!nodeId) throw Error('Backup input did not open');
+        await send('DOM.setFileInputFiles', {nodeId, files: [backupFile]});
+        await waitUntil(async () => (await send('Accessibility.getFullAXTree')).nodes.some(
+          node => !node.ignored && node.name?.value === 'サイズの大きいバックアップ'), 'Large archive confirmation');
+        const controls = (await send('Accessibility.getFullAXTree')).nodes;
+        const hasRead = controls.some(node => !node.ignored && node.name?.value === '読み込む');
+        await clickLabel(page, hasRead ? '読み込む' : '削除');
+        await waitUntil(async () => (await send('Accessibility.getFullAXTree')).nodes.some(
+          node => !node.ignored && node.name?.value === 'バックアップを復元'), 'Parsed archive', 120000);
+      }
+      await pickBackup();
+      await clickLabel(page, '復元', {exact: true});
+      const saves = () => evaluate("deep('flt-semantics').some(node => node.textContent.includes('バックアップを復元しました') || node.getAttribute('aria-label')?.includes('バックアップを復元しました'))");
+      await waitUntil(saves, 'First backup committed', 120000);
+      await pause(3500);
+      await sample('prior backup');
+      let finished = false;
+      const restoring = (async () => {
+        await pickBackup();
+        await clickLabel(page, '復元', {exact: true});
+        await waitUntil(saves, 'Second backup committed', 120000);
+      })().finally(() => { finished = true; });
+      // Observe both the import and its atomic write over an existing archive.
+      do {
+        await sample('restore', 300);
+      } while (!finished);
+      await restoring;
+      return;
+    }
     await dwell('home');
     await click('計測と録画');
     await click('カメラを開く');
@@ -155,7 +206,7 @@ async function run() {
     const before=Date.now();
     await click('計測を開始');
     async function readActiveSession() {
-      return evaluate(`new Promise((resolve,reject)=>{const r=indexedDB.open('bottleflip');r.onerror=()=>reject(r.error);r.onsuccess=()=>{const d=r.result;const q=d.transaction('snapshots').objectStore('snapshots').get('data');q.onsuccess=()=>{d.close();try{resolve(JSON.parse(q.result).sessions.at(-1))}catch{resolve(null)}};q.onerror=()=>{d.close();reject(q.error)}}})`);
+      return evaluate(latestSession);
     }
     await waitUntil(async()=> (await readActiveSession())?.changes[0].mode==='camera','camera session');
     console.log(JSON.stringify({startClickToPersistMs:Date.now()-before,settings:await evaluate("streamStats[0].deref()?.getVideoTracks()[0].getSettings().frameRate")}));

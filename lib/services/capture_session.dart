@@ -373,8 +373,15 @@ extension CaptureSessions on FlipController {
   Future<BackupSaveResult> exportUnsavedCapture() {
     final pending = _pendingCapture;
     if (pending == null) throw const CaptureException(CaptureIssue.storage);
+    var recovery = pending.apply(pending.base);
+    final existingIds = players.map((player) => player.id).toSet();
+    for (final player in recovery.players) {
+      if (!existingIds.contains(player.id)) {
+        recovery = recovery.withoutPlayer(player.id);
+      }
+    }
     return writeBackup(
-      pending.apply(pending.base),
+      recovery,
       'bottleflip-backup-unsaved-${now.millisecondsSinceEpoch}.json',
     );
   }

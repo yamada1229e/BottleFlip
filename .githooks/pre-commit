@@ -1,28 +1,6 @@
 #!/bin/sh
 set -eu
-
-# Print file paths only. Never print a token or key from the Git index.
-paths=$(git ls-files --cached --ignored \
-  --exclude='.env' --exclude='.env.*' --exclude='.secrets/' \
-  --exclude='*.key' --exclude='*.pem' --exclude='*.p12' --exclude='*.pfx' \
-  --exclude='*.keystore' --exclude='*.jks' --exclude='key.properties' \
-  --exclude='*.mobileprovision' --exclude='*.provisionprofile' \
-  --exclude='*.p8' --exclude='.netrc' --exclude='credentials.json' \
-  --exclude='bottleflip-backup*.json' --exclude='bottleflip-feedback*.json' \
-  --exclude='bottleflip-video-*.webm' --exclude='bottleflip-video-*.mp4' \
-  --exclude='bottleflip-video-*.mov' \
-  --exclude='bottleflip.json' --exclude='bottleflip.json.*' --exclude='/data.json' \
-  --exclude='service-account*.json')
-if [ -n "$paths" ]; then
-  printf 'Remove credential or device data files from the Git index:\n%s\n' "$paths" >&2
-  exit 1
+if [ "${OS:-}" = Windows_NT ]; then
+  exec python -B tool/audit_git.py --index
 fi
-
-pattern='-----BEGIN ([[:alnum:] ]+ )?PRIVATE KEY-----|gh[pousr]_[[:alnum:]]{36,}|github_pat_[[:alnum:]_]{40,}|(AKIA|ASIA)[A-Z0-9]{16}|AIza[[:alnum:]_-]{35}|sk-(proj-)?[[:alnum:]_-]{32,}|xox[baprs]-[[:alnum:]-]{10,}'
-if git grep --cached -I -l -E -e "$pattern"; then
-  printf 'Potential credentials found in the Git index. Review the files above.\n' >&2
-  exit 1
-else
-  status=$?
-  [ "$status" -eq 1 ] || exit "$status"
-fi
+exec python3 -B tool/audit_git.py --index

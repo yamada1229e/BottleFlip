@@ -85,3 +85,6 @@ __pycache__/
 .pytest_cache/
 *.tmp
 *.crdownload
+*.hprof
+.kotlin/
+bottleflip-recovery.*

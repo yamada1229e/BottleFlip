@@ -25,7 +25,47 @@ function usedRenderer() {
   return "full";
 }
 
-async function installOfflineCache() {
+let observedRegistration, inspectRegistration, failedCandidate;
+let watchedWorker;
+
+function observeRegistration(registration, candidate) {
+  if (inspectRegistration) {
+    observedRegistration.removeEventListener("updatefound", inspectRegistration);
+    navigator.serviceWorker.removeEventListener("controllerchange", inspectRegistration);
+  }
+  observedRegistration = registration;
+  const inspect = () => {
+    const waiting = registration.waiting;
+    window.bottleFlipUpdateReady?.(Boolean(waiting && navigator.serviceWorker.controller));
+    const worker = registration.installing;
+    if (!worker || worker === watchedWorker) return;
+    watchedWorker = worker;
+    const changed = () => {
+      if (!["installed", "redundant", "activated"].includes(worker.state)) return;
+      worker.removeEventListener("statechange", changed);
+      if (inspectRegistration !== inspect) return;
+      if (worker.state === "redundant" && worker.scriptURL === candidate.href &&
+          (!observedRegistration.installing || observedRegistration.installing === worker) &&
+          !observedRegistration.waiting) {
+        failedCandidate = candidate.searchParams.get("version");
+        window.bottleFlipOfflineIssue?.(true);
+      } else if (worker.state !== "redundant" && worker.scriptURL === candidate.href) {
+        failedCandidate = undefined;
+        window.bottleFlipOfflineIssue?.(false);
+      }
+      if (inspectRegistration === inspect) inspect();
+    };
+    worker.addEventListener("statechange", changed);
+    changed();
+  };
+  inspectRegistration = inspect;
+  watchedWorker = undefined;
+  registration.addEventListener("updatefound", inspect);
+  navigator.serviceWorker.addEventListener("controllerchange", inspect);
+  inspect();
+}
+
+async function installOfflineCache(force) {
   if (!navigator.serviceWorker || !globalThis.crypto?.subtle) return;
   const aborter = new AbortController();
   const timer = setTimeout(() => aborter.abort(), 15000);
@@ -35,6 +75,9 @@ async function installOfflineCache() {
     });
     if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("json")) {
       throw Error("Release manifest unavailable");
+    }
+    if (response.headers.get("X-BottleFlip-Cached") === "1") {
+      return navigator.serviceWorker.getRegistration(document.baseURI);
     }
     const reader = response.body.getReader();
     const buffer = new Uint8Array(256 * 1024);
@@ -58,23 +101,24 @@ async function installOfflineCache() {
     const worker = new URL("bottleflip-worker.js", document.baseURI);
     worker.searchParams.set("version", version);
     worker.searchParams.set("renderer", usedRenderer());
+    const existing = await navigator.serviceWorker.getRegistration(document.baseURI);
+    const sameCandidate = other => {
+      if (!other) return false;
+      const url = new URL(other.scriptURL);
+      return url.searchParams.get("version") === version &&
+        url.searchParams.get("renderer") === worker.searchParams.get("renderer");
+    };
+    if (existing && [existing.waiting, existing.installing, existing.active].some(sameCandidate)) {
+      const known = [existing.waiting, existing.installing, existing.active].find(sameCandidate);
+      observeRegistration(existing, new URL(known.scriptURL));
+      return existing;
+    }
+    // Distinguish an explicit retry of a failed installation from the
+    // browser's previous registration job for that same script URL.
+    if (force && failedCandidate === version) worker.searchParams.set("retry", crypto.randomUUID());
     const registration = await withDeadline(navigator.serviceWorker.register(worker, {updateViaCache: "none"}), 20000);
     window.bottleFlipOfflineIssue?.(false);
-    const check = () => {
-      if (registration.waiting && navigator.serviceWorker.controller) window.bottleFlipUpdateReady?.();
-      const installing = registration.installing;
-      if (!installing) return;
-      const changed = () => {
-        if (installing.state === "installed" && navigator.serviceWorker.controller) window.bottleFlipUpdateReady?.();
-        if (installing.state === "redundant") window.bottleFlipOfflineIssue?.(true);
-        if (["installed", "redundant", "activated"].includes(installing.state)) {
-          installing.removeEventListener("statechange", changed);
-        }
-      };
-      installing.addEventListener("statechange", changed);
-      changed();
-    };
-    check();
+    observeRegistration(registration, worker);
     return registration;
   } catch {
     window.bottleFlipOfflineIssue?.(true);
@@ -83,13 +127,23 @@ async function installOfflineCache() {
   }
 }
 
-let lastCheck = 0, checking, visibleApp = false;
-window.bottleFlipCheckUpdate = function(force = false) {
-  if (checking) return checking;
-  if (!force && Date.now() - lastCheck < 120000) return Promise.resolve();
+let lastCheck = 0, checking, queuedCheck, visibleApp = false;
+function checkUpdate(force) {
   lastCheck = Date.now();
-  checking = installOfflineCache().finally(() => { checking = undefined; });
+  checking = installOfflineCache(force).finally(() => { checking = undefined; });
   return checking;
+}
+
+window.bottleFlipCheckUpdate = function(force = false) {
+  if (checking) {
+    if (!force) return checking;
+    return queuedCheck ??= checking.then(() => {
+      queuedCheck = undefined;
+      return checkUpdate(true);
+    });
+  }
+  if (!force && Date.now() - lastCheck < 120000) return Promise.resolve();
+  return checkUpdate(force);
 };
 window.addEventListener("flutter-first-frame", () => {
   visibleApp = true;

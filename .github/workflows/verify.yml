@@ -2,9 +2,10 @@ name: BottleFlip 検証
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main, 'develop/**']
   pull_request:
     branches: [main, develop/v0.2.0]
-    paths-ignore: ['**/*.md', 'docs/**']
 
 permissions:
   contents: read
@@ -14,7 +15,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  git-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: python3 -B tool/audit_git.py
+
   web:
+    needs: git-audit
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -28,10 +40,9 @@ jobs:
           fetch-depth: 0
       - name: 固定したローカル配布資産を検証
         run: |
-          python3 -B tool/audit_git.py
           python3 -B tool/verify_gradle_wrapper.py
           python3 -B tool/verify_vision_assets.py
-          python3 -B -m unittest discover -s test -p test_web_release.py
+          python3 -B -m unittest discover -s test -p 'test_*.py'
       - name: 公式Flutter SDKを取得・検証
         shell: bash
         working-directory: ${{ runner.temp }}
@@ -50,10 +61,10 @@ jobs:
       - name: Webリリースと端末内統合試験
         run: |
           flutter build web --no-pub --no-web-resources-cdn --web-content-hash
-          python3 -B tool/prepare_web_release.py
-          python3 -B tool/prepare_web_release.py --check
-          python3 -B tool/verify_vision_assets.py build/web
-          for db in 1 3 4; do
+          python3 -B tool/prepare_web_release.py build/web --publish-dir build/web-publish
+          python3 -B tool/prepare_web_release.py build/web-publish --check
+          python3 -B tool/verify_vision_assets.py build/web-publish
+          for db in 1 3 4 5; do
             BOTTLEFLIP_TEST_IDB="$db" node test/indexeddb_chrome_test.cjs "$RUNNER_TEMP/flutter/bin/cache/dart-sdk/bin/dart" "$(command -v google-chrome)"
           done
-          node test/pwa_chrome_test.cjs build/web "$(command -v google-chrome)"
+          node test/pwa_chrome_test.cjs build/web-publish "$(command -v google-chrome)"

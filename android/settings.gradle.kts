@@ -20,7 +20,14 @@ pluginManagement {
 plugins {
     id("dev.flutter.flutter-plugin-loader") version "1.0.0"
     id("com.android.application") version "9.3.1" apply false
-    id("org.jetbrains.kotlin.android") version "2.4.20" apply false
+    id("org.jetbrains.kotlin.android") version "2.4.21" apply false
+}
+
+// Use an isolated Gradle user home for release dependency validation.
+buildCache {
+    local {
+        isEnabled = false
+    }
 }
 
 include(":app")

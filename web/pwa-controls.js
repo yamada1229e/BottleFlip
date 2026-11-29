@@ -78,9 +78,9 @@
       signal();
     }
   };
-  window.bottleFlipUpdateReady = () => {
-    if (!updateReady) {
-      updateReady = true;
+  window.bottleFlipUpdateReady = value => {
+    if (updateReady !== value) {
+      updateReady = value;
       signal();
     }
   };

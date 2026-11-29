@@ -10,7 +10,8 @@ const previous = "bottleflip:" + root + ":previous-version";
 const digest = body => createHash("sha256").update(body).digest("hex");
 
 function worker({ asset = "page", changeManifest = false, badEntry = false, model = "data",
-  quota = false, stalled = false, legacyRegistration = false, stores = new Map([[previous, new Map()]]), revision = 0 } = {}) {
+  quota = false, stalled = false, legacyRegistration = false, stores = new Map([[previous, new Map()]]),
+  revision = 0, policy } = {}) {
   const entries = [
     { url: "index.html", hash: digest("page"), size: 4 },
     { url: "flutter_bootstrap.js", hash: digest("boot"), size: 4 },
@@ -19,7 +20,8 @@ function worker({ asset = "page", changeManifest = false, badEntry = false, mode
     { url: "canvaskit/chromium/canvaskit.wasm", hash: digest("wasm"), size: 4 },
   ];
   if (badEntry) entries.push({ url: "../outside.js", hash: digest("test"), size: 4 });
-  const manifest = JSON.stringify({ version: 2, entries, revision });
+  if (policy) entries.push({url: "vision/loader.mjs", hash: digest("code"), size: 4});
+  const manifest = JSON.stringify({ version: 2, entries, revision, policy });
   const name = "bottleflip:" + root + ":" + digest(manifest) + ":full";
   const listeners = {};
   const requests = [];
@@ -56,6 +58,7 @@ function worker({ asset = "page", changeManifest = false, badEntry = false, mode
     switch (href) {
       case root + "canvaskit/chromium/canvaskit.wasm": return new Response("wasm");
       case root + "vision/model.tflite": return new Response(model);
+      case root + "vision/loader.mjs": return new Response("code", {headers: {"X-Test-Policy": policy}});
       case root + "index.html": return new Response(asset, {headers: {
         "Content-Security-Policy": "connect-src 'self'", "Permissions-Policy": "geolocation=()",
         "X-Content-Type-Options": "nosniff", "Content-Encoding": "gzip",
@@ -100,6 +103,7 @@ test("installs verified bytes and serves the active page offline", async () => {
   assert.ok(!w.stores.has(previous));
   w.offline();
   assert.equal(await (await w.navigate()).text(), "page");
+  assert.equal((await w.request("precache_manifest.json")).headers.get("X-BottleFlip-Cached"), "1");
 });
 
 test("a changed manifest leaves the previous cache intact", async () => {
@@ -185,15 +189,15 @@ test("stalled installation times out and preserves the existing version", async 
 });
 
 test("startup watchdog exposes manual retry without reloading or touching app data", () => {
-  const html = readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
-  const inline = html.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
+  const script = readFileSync(require("node:path").join(__dirname, "../web/startup.js"), "utf8");
   let deadline, firstFrame, retry, reloads = 0, cleared = 0;
   const button = {hidden: true, addEventListener: (_, fn) => { retry = fn; }};
   const progress = {hidden: false};
   const status = {textContent: ""};
   const splash = {isConnected: true, querySelector: () => progress, remove() { this.isConnected = false; }};
-  const ids = {"bottleflip-splash": splash, "startup-retry": button, "startup-status": status};
-  runInNewContext(inline, {document: {getElementById: id => ids[id]}, navigator: {language: "ja"},
+  const ids = {"bottleflip-splash": splash, "startup-retry": button, "startup-status": status,
+    "flutter-bootstrap": {addEventListener() {}}};
+  runInNewContext(script, {document: {getElementById: id => ids[id]}, navigator: {language: "ja"},
     location: {reload: () => reloads++}, setTimeout: f => { deadline = f; return 1; },
     clearTimeout: () => cleared++, window: {addEventListener: (type, f) => { if (type === "flutter-first-frame") firstFrame = f; }}});
   deadline();
@@ -226,6 +230,22 @@ test("cached documents keep publisher security policy headers after decoding", a
   assert.equal(headers.get("Permissions-Policy"), "geolocation=()");
   assert.equal(headers.get("X-Content-Type-Options"), "nosniff");
   assert.equal(headers.get("Content-Encoding"), null);
+});
+
+test("a new header policy refreshes executable asset headers and keeps model data", async () => {
+  const before = worker({policy: digest("old-policy")});
+  await before.install();
+  await before.activate();
+  assert.equal((await before.command("prepare-vision")).ready, true);
+  const policy = digest("new-policy");
+  const after = worker({stores: before.stores, policy});
+  await after.install();
+  await after.activate();
+  assert.equal((await after.command("offline-state")).ready, false);
+  const loader = await after.request("vision/loader.mjs");
+  assert.equal(loader.headers.get("X-Test-Policy"), policy);
+  assert.equal((await after.command("prepare-vision")).ready, true);
+  assert.ok(!after.requests.includes(root + "vision/model.tflite"));
 });
 
 test("a full optional cache can use only hash-verified online bytes for AI", async () => {

@@ -19,5 +19,6 @@ Future<bool> confirmLargeBackup(BuildContext context, int? bytes) {
             '$size MiB のファイルを読み込みます。端末によっては時間がかかります。',
             'Read a $size MiB file. This can take some time.',
           ),
+    action: context.t('読み込む', 'Read backup'),
   );
 }

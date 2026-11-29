@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="description" content="BottleFlip records bottle flips, tracks progress and unlocks achievements offline.">
   <meta name="theme-color" content="#000000">
-  <meta http-equiv="Content-Security-Policy" content="connect-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'self'; object-src 'none'; form-action 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self'; worker-src 'self' blob:; manifest-src 'self'">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <meta name="apple-mobile-web-app-title" content="BottleFlip">
@@ -30,30 +30,9 @@
     <progress aria-label="読み込み中 / Loading"></progress>
     <button type="button" id="startup-retry" hidden></button>
   </div>
-  <script>
-    (() => {
-      const splash = document.getElementById("bottleflip-splash");
-      const retry = document.getElementById("startup-retry");
-      const japanese = (navigator.language || "ja").startsWith("ja");
-      retry.textContent = japanese ? "再試行" : "Try again";
-      retry.addEventListener("click", () => location.reload());
-      window.bottleFlipStartupProblem = () => {
-        if (!splash.isConnected) return;
-        splash.querySelector("progress").hidden = true;
-        document.getElementById("startup-status").textContent = japanese
-          ? "起動に時間がかかっています。初回はオンラインで開いてください。"
-          : "Startup is taking longer than expected. An internet connection is needed on the first visit.";
-        retry.hidden = false;
-      };
-      const timer = setTimeout(window.bottleFlipStartupProblem, 20000);
-      window.addEventListener("flutter-first-frame", () => {
-        clearTimeout(timer);
-        splash.remove();
-      }, {once: true});
-    })();
-  </script>
+  <script id="flutter-bootstrap" src="flutter_bootstrap.js" defer></script>
+  <script src="startup.js"></script>
   <script src="pwa-controls.js"></script>
   <script src="bottle-detector.js"></script>
-  <script src="flutter_bootstrap.js" async onerror="window.bottleFlipStartupProblem()"></script>
 </body>
 </html>

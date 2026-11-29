@@ -50,11 +50,11 @@ function connect(socket) {
   return {send, evaluate, outbound};
 }
 
-async function clickLabel(devtools, label) {
+async function clickLabel(devtools, label, {exact = false} = {}) {
   const find = async () => {
     const tree = await devtools.send("Accessibility.getFullAXTree");
     const matching = tree.nodes.filter(node => !node.ignored && node.backendDOMNodeId &&
-      String(node.name?.value || "").includes(label));
+      (exact ? node.name?.value === label : String(node.name?.value || "").includes(label)));
     return matching.find(node => ["button", "link"].includes(node.role?.value)) ||
       matching.find(node => node.role?.value !== "StaticText");
   };

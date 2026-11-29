@@ -4,6 +4,9 @@ const { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } = require("
 const { createServer } = require("node:http");
 const { dirname, extname, join, resolve, sep } = require("node:path");
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
+const policy = require("../tool/web_response_headers.json");
+const { latestSession } = require("./support/browser_snapshot.cjs");
 
 const project = resolve(__dirname, "..");
 const build = resolve(project, process.argv[2] || "build/web");
@@ -74,7 +77,15 @@ async function clickLabel(devtools, label) {
     return matching.find(node => ["button", "link"].includes(node.role?.value)) ||
       matching.find(node => node.role?.value !== "StaticText");
   };
-  const node = await waitUntil(find, "Missing accessible control " + label, 12000);
+  let node = await find();
+  for (const deltaY of [625, 625, 650, 850, -1200, -1200, -1200]) {
+    if (node) break;
+    await devtools.send("Input.dispatchMouseEvent", {type: "mouseWheel", x: 500, y: 640,
+      deltaX: 0, deltaY});
+    await pause(250);
+    node = await find();
+  }
+  node ??= await waitUntil(find, "Missing accessible control " + label, 12000);
   const remote = await devtools.send("DOM.resolveNode", {backendNodeId:node.backendDOMNodeId});
   await devtools.send("Runtime.callFunctionOn", {
     objectId: remote.object.objectId,
@@ -86,6 +97,8 @@ async function run() {
   assert.ok(build.startsWith(project + sep), "Use a build directory inside the project");
   const manifest = readFileSync(join(build, "precache_manifest.json"));
   const parsed = JSON.parse(manifest);
+  const updatedManifest = Buffer.concat([manifest, Buffer.from("\n")]);
+  const updatedVersion = createHash("sha256").update(updatedManifest).digest("hex");
   assert.equal(parsed.version, 2, "Run the full SHA-256 release verification first");
   const cached = new Set(parsed.entries.map(entry => entry.url));
   for (const asset of ["bottle-detector.js", "pwa-controls.js", "vision/vision_bundle.mjs",
@@ -95,21 +108,31 @@ async function run() {
   }
 
   let online = true, secondBuild = false, failNextUpdate = false, blockBootstrap = true;
-  const paths = [];
+  const paths = [], workerRequests = [], versions = new Map(), securityMessages = [];
+  let stage = "startup";
   mkdirSync(base, {recursive: true});
   const scratch = mkdtempSync(join(base, "pwa-regression-"));
   const server = createServer((request, response) => {
     if (!online) return response.writeHead(503).end();
     try {
-      const path = new URL(request.url, "http://localhost").pathname;
+      const requested = new URL(request.url, "http://localhost");
+      const path = requested.pathname;
       paths.push(path);
+      if (["/index.html", "/precache_manifest.json", "/bottleflip-worker.js"].includes(path)) {
+        workerRequests.push([stage, path, requested.searchParams.get("version")?.slice(0, 8),
+          requested.searchParams.has("retry"), failNextUpdate]);
+      }
       if (blockBootstrap && path === "/flutter_bootstrap.js") return response.writeHead(503).end();
       if (failNextUpdate && path === "/index.html") return response.writeHead(503).end();
       const file = resolve(build, "." + (path === "/" ? "/index.html" : path));
       if (!file.startsWith(build + sep)) return response.writeHead(403).end();
+      for (const [header, value] of Object.entries(policy.common)) response.setHeader(header, value);
+      const asset = path === "/" ? "index.html" : path.slice(1);
+      const csp = policy.documents[asset] || policy.workers[asset];
+      if (csp) response.setHeader("Content-Security-Policy", csp);
       response.setHeader("Content-Type", mimeTypes.get(extname(file)) || "application/octet-stream");
       response.end(path === "/precache_manifest.json" && secondBuild
-        ? Buffer.concat([manifest, Buffer.from("\n")])
+        ? updatedManifest
         : readFileSync(file));
     } catch {
       response.writeHead(404).end();
@@ -139,7 +162,25 @@ async function run() {
       socket.addEventListener("error", reject, {once:true});
     });
     const devtools = connect(socket);
-    const {send, evaluate, outbound} = devtools;
+    let {send, evaluate} = devtools;
+    const {outbound} = devtools;
+    const observe = ({data}) => {
+      const event = JSON.parse(data);
+      if (event.method === "ServiceWorker.workerVersionUpdated") {
+        for (const info of event.params.versions) {
+          const key = new URL(info.scriptURL).searchParams.get("version")?.slice(0, 8);
+          const states = versions.get(info.versionId) || [];
+          states.push(key + ":" + info.status);
+          versions.set(info.versionId, Array.from(new Set(states)));
+        }
+      }
+      if (event.method === "Log.entryAdded" && event.params.entry.source === "security") {
+        securityMessages.push(event.params.entry.text);
+      }
+    };
+    socket.addEventListener("message", observe);
+    await send("ServiceWorker.enable");
+    await send("Log.enable");
     await send("Page.enable");
     await send("Network.enable");
     await send("Page.addScriptToEvaluateOnNewDocument", {source: `
@@ -149,6 +190,14 @@ async function run() {
       };
       const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
       window.cameraRequests = [];
+      window.recorders = [];
+      const OriginalRecorder = window.MediaRecorder;
+      window.MediaRecorder = class extends OriginalRecorder {
+        constructor(...arguments_) {
+          super(...arguments_);
+          window.recorders.push(this);
+        }
+      };
       window.inferenceWorkers = {started: 0, released: 0};
       const BrowserWorker = window.Worker;
       window.Worker = class extends BrowserWorker {
@@ -195,20 +244,7 @@ async function run() {
     await waitUntil(() => evaluate("window.bfFindDeep('flt-semantics').length > 0"), "Could not enable the accessibility tree");
     await clickLabel(devtools, "計測と録画");
     await clickLabel(devtools, "計測を開始");
-    const readSession = async () => await evaluate(`new Promise((resolve, reject) => {
-      const request = indexedDB.open('bottleflip');
-      request.onerror = () => reject(request.error);
-      request.onsuccess = () => {
-        const db = request.result;
-        const read = db.transaction('snapshots').objectStore('snapshots').get('data');
-        read.onsuccess = () => {
-          const value = read.result;
-          db.close();
-          resolve(typeof value === 'string' ? JSON.parse(value).sessions?.at(-1) : null);
-        };
-        read.onerror = () => { db.close(); reject(read.error); };
-      };
-    })`);
+    const readSession = () => evaluate(latestSession);
     const session = await waitUntil(readSession, "The real app did not save a camera-only session");
     assert.equal(session.preference, "automatic");
     assert.equal(session.changes[0].mode, "camera");
@@ -219,18 +255,28 @@ async function run() {
     assert.equal(settings.requested.width.ideal, 1920);
     assert.equal(settings.requested.height.ideal, 1080);
     assert.equal(settings.requested.frameRate.ideal, 60);
+    await clickLabel(devtools, "録画を開始");
+    const recording = () => evaluate("recorders.some(recorder => recorder.state === 'recording')");
+    await waitUntil(recording, "Could not start a recording before update");
     const before = await evaluate("window.sessionCookie = String(performance.timeOrigin)");
+    stage = "reject update";
     secondBuild = true;
     failNextUpdate = true;
     await evaluate("window.bottleFlipCheckUpdate(true)");
     await waitUntil(() => evaluate("window.bottleFlipPwaState().offlineIssue"), "Failed update was not reported");
     assert.equal(await evaluate("window.sessionCookie"), before, "A failed update reloaded the app");
     assert.equal((await readSession()).reason, null, "A failed update stopped measurement");
+    stage = "retry";
     failNextUpdate = false;
     await evaluate("window.bottleFlipCheckUpdate(true)");
     await waitUntil(() => evaluate("window.bottleFlipPwaState().updateReady"), "PWA update was not detected");
     assert.equal(await evaluate("window.sessionCookie"), before, "PWA reloaded during measurement");
     assert.equal((await readSession()).reason, null, "PWA interrupted measurement");
+    assert.equal(await recording(), true, "PWA interrupted recording");
+    assert.equal(await evaluate(`navigator.serviceWorker.getRegistration().then(reg =>
+      new URL(reg.waiting.scriptURL).searchParams.get("version"))`), updatedVersion);
+    await clickLabel(devtools, "録画を停止して保存");
+    await waitUntil(async () => !(await recording()), "Recording did not stop");
     await clickLabel(devtools, "計測を終了");
     await waitUntil(async () => (await readSession())?.reason === "stopped", "Could not end the session");
     const inferenceReleased = () => evaluate(`inferenceWorkers.started === inferenceWorkers.released &&
@@ -249,15 +295,55 @@ async function run() {
       await waitUntil(async () => (await readSession())?.reason === "stopped", "Could not end repeated session");
       assert.equal(await inferenceReleased(), true, "Repeated sessions retained inference");
     }
+    const cachedHeaders = await evaluate(`fetch('index.html').then(r => [
+      r.headers.get("Content-Security-Policy"), r.headers.get("Permissions-Policy"),
+    ])`);
+    assert.equal(cachedHeaders[0], policy.documents["index.html"]);
+    assert.equal(cachedHeaders[1], policy.common["Permissions-Policy"]);
+    // Close the actual tab. Navigating away can leave an old controlled
+    // document alive in Chromium's back-forward cache.
+    stage = "activate after close";
+    const blank = await send("Target.createTarget", {url: "about:blank"});
+    const port = readFileSync(join(scratch, "DevToolsActivePort"), "utf8").split(/\r?\n/)[0];
+    const replacement = await waitUntil(async () => {
+      const tabs = await (await fetch("http://127.0.0.1:" + port + "/json/list")).json();
+      return tabs.find(tab => tab.id === blank.targetId);
+    }, "Could not open replacement tab");
+    const nextSocket = new WebSocket(replacement.webSocketDebuggerUrl);
+    await once(nextSocket, "open", {signal: AbortSignal.timeout(5000)});
+    const next = connect(nextSocket);
+    nextSocket.addEventListener("message", observe);
+    await next.send("ServiceWorker.enable");
+    await next.send("Log.enable");
+    const closed = await next.send("Target.closeTarget", {targetId: target.id});
+    assert.equal(closed.success, true);
+    const candidateState = updatedVersion.slice(0, 8) + ":activated";
+    await waitUntil(() => [...versions.values()].some(states => states.includes(candidateState)),
+      "Candidate did not activate with all app tabs closed");
+    socket.close();
+    socket = nextSocket;
+    ({send, evaluate} = next);
+    await send("Page.enable");
+    await send("Network.enable");
+    await send("Page.navigate", {url: origin});
+    await waitUntil(ready, "Updated app could not start");
+    await waitUntil(() => evaluate(`new URL(navigator.serviceWorker.controller.scriptURL).searchParams.get("version") === "${updatedVersion}"`),
+      "Waiting update did not become active");
+    assert.equal((await readSession()).id, previous);
     online = false;
     await send("Page.reload");
     await pause(300);
     await waitUntil(ready, "Could not reopen while the server was offline");
     assert.equal(await evaluate("window.bottleFlipPrepareDetector()"), true);
-    assert.equal(outbound.filter(url => /^https?:/.test(url) && !url.startsWith(origin + "/")).length, 0,
+    assert.equal([...outbound, ...next.outbound].filter(url => /^https?:/.test(url) && !url.startsWith(origin + "/")).length, 0,
       "The app requested a resource outside the test origin");
     console.log("PASS: lazy shell (one renderer, no AI requests), verified offline model, repeated camera-only sessions and release, failed update recovery and waiting update during measurement");
     console.log("Chrome test camera actual stream:", settings.actual.width, "×", settings.actual.height, "@", settings.actual.frameRate, "fps");
+  } catch (error) {
+    throw Error(error.message + "\n" + JSON.stringify({
+      stage, workerRequests: workerRequests.slice(-20), versions: [...versions.values()],
+      security: securityMessages.slice(-5),
+    }));
   } finally {
     socket?.close();
     // Close the browser normally so Chromium can flush its temporary databases.

@@ -58,6 +58,10 @@ function verifiedEntries(manifest) {
       manifest.entries.length === 0 || manifest.entries.length > 512) {
     throw Error("Unsupported offline manifest");
   }
+  if (manifest.policy !== undefined &&
+      (typeof manifest.policy !== "string" || !digestPattern.test(manifest.policy))) {
+    throw Error("Invalid offline policy");
+  }
   const entries = new Map();
   let total = 0;
   for (const { url, hash, size } of manifest.entries) {
@@ -73,6 +77,8 @@ function verifiedEntries(manifest) {
     }
     const key = new URL(href);
     key.searchParams.set("bottleflip-sha256", hash);
+    // Executable responses can have a new security policy with the same body.
+    if (/\.(?:html|m?js)$/.test(url)) key.searchParams.set("policy-version", manifest.policy ?? version);
     entries.set(href, { hash, size, group: group(url), key: key.href });
     total += size;
     if (total > maxCacheBytes) throw Error("Offline cache is too large");
@@ -162,7 +168,8 @@ self.addEventListener("activate", event => event.waitUntil((async () => {
     if (digestPattern.test(name.slice(prefix.length))) {
       const legacy = await caches.open(name);
       for (const [url, entry] of entries) {
-        if (!["vision", "font", "notices"].includes(entry.group) || await optional.match(entry.key)) continue;
+        if (!["vision", "font", "notices"].includes(entry.group) ||
+            new URL(entry.key).searchParams.has("policy-version") || await optional.match(entry.key)) continue;
         const old = await legacy.match(url);
         if (!old) continue;
         try {
@@ -244,7 +251,11 @@ self.addEventListener("fetch", event => {
         const { body } = await download(manifestUrl, maxManifestBytes, 12000);
         return new Response(body, { headers: { "Content-Type": "application/json" } });
       } catch {
-        return (await cache.match(manifestUrl)) ?? Response.error();
+        const saved = await cache.match(manifestUrl);
+        return saved ? new Response(saved.body, {headers: {
+          "Content-Type": "application/json",
+          "X-BottleFlip-Cached": "1",
+        }}) : Response.error();
       }
     }
     const url = new URL(request.url);

@@ -1,0 +1,27 @@
+// Apply the stable Kotlin version to the app and Flutter's included build.
+def patchedKotlin = '2.4.21'
+
+gradle.beforeSettings { settings ->
+    settings.pluginManagement.resolutionStrategy.eachPlugin {
+        if (requested.id.id in ['org.jetbrains.kotlin.android', 'org.jetbrains.kotlin.jvm']) {
+            useVersion(patchedKotlin)
+        }
+    }
+    settings.buildCache {
+        local { enabled = false }
+    }
+}
+
+gradle.beforeProject { project ->
+    [project.configurations, project.buildscript.configurations].each { configurations ->
+        configurations.configureEach {
+            resolutionStrategy.eachDependency {
+                if (requested.group == 'org.jetbrains.kotlin' &&
+                    requested.name == 'kotlin-gradle-plugin') {
+                    useVersion(patchedKotlin)
+                    because('CVE-2026-53914')
+                }
+            }
+        }
+    }
+}
