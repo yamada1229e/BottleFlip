@@ -67,12 +67,15 @@ python -B tool/verify_vision_assets.py
 
 依存と固定配布資産の検査、静的解析、テスト、Webビルドを実行するCI定義を用意しています。自分でコミットする際にも `git -c core.hooksPath=.githooks commit` でステージの検査を使えます。初期コミットの著者・コミッターメールは履歴の共有先から見えるため、ソース共有時はリポジトリの公開範囲とアクセス権を確認してください。 [GitHub Actions 設定](.github/workflows/verify.yml)
 
-Androidの依存確認・リリース検証では、Gradle 9.9.2、JDK 17以上、Android API 36を用意し、Flutter同梱ビルドにもKotlin 2.4.21を指定する初期化スクリプトを渡します。開発用のGradleキャッシュは信頼できるビルドごとに分けます。 [Gradle初期化スクリプト](tool/android_kotlin.init.gradle)
+Androidの通常のFlutter CLIは、リポジトリのGradle Wrapperを経由して同梱初期化スクリプトを自動適用します。初期化スクリプトはFlutter SDK内のビルドもKotlin 2.4.21に揃えます。Gradle 9.9.2、JDK 17以上、Android API 36を用意し、信頼できるビルドごとにGradleキャッシュを分けます。
 
 ```powershell
-$kotlinInit = (Resolve-Path tool/android_kotlin.init.gradle).Path
-.\android\gradlew.bat --project-dir android --init-script $kotlinInit --no-build-cache :gradle:dependencies --configuration runtimeClasspath
+python -B tool/verify_gradle_wrapper.py
+.\android\gradlew.bat --project-dir android --offline :gradle:dependencies --configuration runtimeClasspath
+flutter build apk --release
 ```
+
+IDEなどがWrapperを経由せずGradleを起動する場合は、`--init-script`に`tool/android_kotlin.init.gradle`の絶対パスを渡します。未適用の直接起動はFlutter SDKの依存を解決する前に停止します。IDEの同期と署名済みのリリースビルドは配布前の検収対象です。 [初期化スクリプト](tool/android_kotlin.init.gradle)
 
 MediaPipe Tasks Vision のライセンスと、起動用日本語フォントの再生成に用いた元書体のライセンスを同梱します。 [MediaPipe](web/vision/LICENSE-mediapipe.txt) · [Noto Sans CJK](assets/fonts/OFL-Noto-CJK.txt)
 

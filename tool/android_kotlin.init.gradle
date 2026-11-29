@@ -2,6 +2,7 @@
 def patchedKotlin = '2.4.21'
 
 gradle.beforeSettings { settings ->
+    settings.extensions.extraProperties.set("bottleflipKotlinSecurityInit", patchedKotlin)
     settings.pluginManagement.resolutionStrategy.eachPlugin {
         if (requested.id.id in ['org.jetbrains.kotlin.android', 'org.jetbrains.kotlin.jvm']) {
             useVersion(patchedKotlin)

@@ -4,13 +4,14 @@ from hashlib import sha256
 from pathlib import Path
 
 
-android = Path(__file__).resolve().parents[1] / "android"
+root = Path(__file__).resolve().parents[1]
 expected_files = {
-    "gradle/wrapper/gradle-wrapper.jar": (
+    "android/gradle/wrapper/gradle-wrapper.jar": (
         "621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8"
     ),
-    "gradlew": "e01b5c97892572c82405c02b96a3382379100e7d825ce7c48883d95c26928750",
-    "gradlew.bat": "ad2fac6060c5b929bed15d428e09483e52747d0120874346861ad4ec324af64c",
+    "android/gradlew": "935f0ead6ef1b85b6854d6f0106ca4df3abd497d58221ded293305cbdcd76272",
+    "android/gradlew.bat": "1f57a70282d724b25d7df9dc3f59ef8c7ee985b1eaa5cc06f7aa2b90ebcd5d0a",
+    "tool/android_kotlin.init.gradle": "f67b056d4ce241481161ef29f0db2ea91e5b53e880e481de6f346600adeed0d4",
 }
 expected_properties = {
     "distributionBase": "GRADLE_USER_HOME",
@@ -26,12 +27,12 @@ expected_properties = {
 
 def verify() -> None:
     for name, expected in expected_files.items():
-        data = (android / name).read_bytes()
+        data = (root / name).read_bytes()
         if not name.endswith(".jar"):
             data = data.replace(b"\r\n", b"\n")
         if sha256(data).hexdigest() != expected:
             raise SystemExit(f"Gradle Wrapper digest mismatch: {name}")
-    path = android / "gradle/wrapper/gradle-wrapper.properties"
+    path = root / "android/gradle/wrapper/gradle-wrapper.properties"
     lines = path.read_text(encoding="ascii").splitlines()
     expected = [f"{key}={value}" for key, value in expected_properties.items()]
     if sorted(lines) != sorted(expected):
@@ -40,4 +41,4 @@ def verify() -> None:
 
 if __name__ == "__main__":
     verify()
-    print("Verified Gradle 9.9.2 Wrapper files and distribution checksum pin")
+    print("Verified Gradle 9.9.2 Wrapper, distribution checksum pin and Kotlin initialization script")

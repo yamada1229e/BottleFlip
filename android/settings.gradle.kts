@@ -1,4 +1,11 @@
 pluginManagement {
+    // Flutter invokes the checked-in Wrapper, which installs this rule before
+    // the SDK's included build. Refuse an unprotected direct Gradle invocation.
+    check(extensions.extraProperties.properties["bottleflipKotlinSecurityInit"] == "2.4.21") {
+        "BottleFlip Android requires the checked-in Gradle Wrapper or tool/android_kotlin.init.gradle " +
+            "as a Gradle initialization script before loading the Flutter SDK build."
+    }
+
     val flutterSdkPath =
         run {
             val properties = java.util.Properties()
