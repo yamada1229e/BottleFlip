@@ -246,19 +246,25 @@ class SettingsPage extends StatelessWidget {
                 ),
               ),
               onTap: () async {
-                var saved = false;
+                var result = BackupSaveResult.cancelled;
                 await perform(context, () async {
-                  saved = await writeBackup(
+                  result = await writeBackup(
                     controller.data,
                     'bottleflip-backup-${controller.now.toIso8601String().split('T').first}.json',
                   );
                 });
-                if (saved && context.mounted) {
-                  message(
-                    context,
-                    context.t('バックアップを書き出しました', 'Backup exported'),
-                  );
+                if (!context.mounted || result == BackupSaveResult.cancelled) {
+                  return;
                 }
+                message(
+                  context,
+                  result == BackupSaveResult.saved
+                      ? context.t('バックアップを保存しました', 'Backup saved')
+                      : context.t(
+                          'ダウンロードを開始しました。保存先にファイルがあることを確認してください。',
+                          'Download started. Check that the file was saved.',
+                        ),
+                );
               },
             ),
             ListTile(
@@ -452,8 +458,8 @@ class _PlayersPage extends StatelessWidget {
                           context,
                           context.t('ユーザーを削除', 'Delete player'),
                           context.t(
-                            '${player.name} の記録は未割り当てになります。',
-                            '${player.name}’s flips will become unassigned.',
+                            '${player.name} の記録は未割り当てになります。対戦成績は匿名化し、個人目標・予定は削除します。保存済みの外部バックアップと動画ファイルは別途管理してください。',
+                            'Flips become unassigned. Match scores are anonymized and personal goals and schedules are removed. Manage previously exported backups and videos separately.',
                           ),
                         );
                         if (accepted && context.mounted) {

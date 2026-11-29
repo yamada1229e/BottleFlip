@@ -50,14 +50,28 @@ class _HistoryPageState extends State<HistoryPage> {
         player is String && controller.player(player as String) == null
         ? PlayerChoice.all
         : player;
-    final filter = (controller.data.records, selection, widget.relatedSession, widget.day,
-        outcome, period, period == Period.all ? null : dayOf(controller.now));
+    final filter = (
+      controller.data.records,
+      selection,
+      widget.relatedSession,
+      widget.day,
+      outcome,
+      period,
+      period == Period.all ? null : dayOf(controller.now),
+    );
     if (_filter != filter) {
       final scoped = forPeriod(
-        filterPlayer(controller.data.records.where((record) =>
-          (widget.relatedSession == null || record.sessionId == widget.relatedSession) &&
-          (widget.day == null || dayOf(record.at) == dayOf(widget.day!)) &&
-          (outcome == null || record.outcome == outcome)), selection),
+        filterPlayer(
+          controller.data.records.where(
+            (record) =>
+                (widget.relatedSession == null ||
+                    record.sessionId == widget.relatedSession) &&
+                (widget.day == null ||
+                    dayOf(record.at) == dayOf(widget.day!)) &&
+                (outcome == null || record.outcome == outcome),
+          ),
+          selection,
+        ),
         period,
         controller.now,
       );
@@ -77,11 +91,15 @@ class _HistoryPageState extends State<HistoryPage> {
                 borderRadius: BorderRadius.vertical(
                   top: index == 0 ? const Radius.circular(16) : Radius.zero,
                   bottom: index + 1 == records.length || index + 1 == limit
-                      ? const Radius.circular(16) : Radius.zero,
+                      ? const Radius.circular(16)
+                      : Radius.zero,
                 ),
               ),
               clipBehavior: Clip.antiAlias,
-              child: _HistoryRow(records[records.length - 1 - index], controller),
+              child: _HistoryRow(
+                records[records.length - 1 - index],
+                controller,
+              ),
             ),
           ),
         if (records.length > limit)
@@ -170,7 +188,7 @@ class _HistoryPageState extends State<HistoryPage> {
                 ),
               ),
             ),
-          )
+          ),
       ],
     );
   }
@@ -184,7 +202,10 @@ class _Filters extends StatelessWidget {
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
       final fieldWidth = MediaQuery.textScalerOf(context).scale(165);
-      final count = (constraints.maxWidth / fieldWidth).floor().clamp(1, children.length);
+      final count = (constraints.maxWidth / fieldWidth).floor().clamp(
+        1,
+        children.length,
+      );
       final width = (constraints.maxWidth - (count - 1) * 10) / count;
       return Wrap(
         spacing: 10,
@@ -227,9 +248,10 @@ class _HistoryRow extends StatelessWidget {
       subtitle: Text(
         [
           context.dateTime(record.at),
-          controller.participant(record)?.name ??
-              player?.name ??
-              context.t('未割り当て', 'Unassigned'),
+          if (controller.participant(record) case final member?)
+            context.competitorName(member)
+          else
+            player?.name ?? context.t('未割り当て', 'Unassigned'),
           if (trace != null)
             '${trace.peakG.toStringAsFixed(1)} g · ${trace.airtimeMs} ms · ${trace.rotations.toStringAsFixed(2)}×',
         ].join('  /  '),
@@ -381,8 +403,8 @@ class _RecordDialogState extends State<_RecordDialog> {
                 if (controller.participant(record) case final member?)
                   Text(
                     context.t(
-                      '対戦参加者 ${member.name}',
-                      'Match participant ${member.name}',
+                      '対戦参加者 ${context.competitorName(member)}',
+                      'Match participant ${context.competitorName(member)}',
                     ),
                   )
                 else

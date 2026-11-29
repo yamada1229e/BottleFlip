@@ -90,6 +90,15 @@ class FlipStats {
   }
 
   FlipStats();
+
+  FlipStats copy() => FlipStats()
+    ..attempts = attempts
+    ..upright = upright
+    ..caps = caps
+    ..current = current
+    ..currentCap = currentCap
+    ..best = best
+    ..bestCap = bestCap;
 }
 
 enum AchievementMetric {

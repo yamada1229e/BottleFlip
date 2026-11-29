@@ -1,3 +1,5 @@
+enum BackupSaveResult { saved, downloadStarted, cancelled }
+
 class BackupInput {
   const BackupInput(this.byteLength, this.open, {this.release});
 

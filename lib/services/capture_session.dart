@@ -1,5 +1,14 @@
 part of 'controller.dart';
 
+class _CaptureWrite {
+  const _CaptureWrite(this.base, this.apply, this.commit, this.announce);
+
+  final FlipData base;
+  final FlipData Function(FlipData) apply;
+  final void Function() commit;
+  final bool announce;
+}
+
 extension CaptureSessions on FlipController {
   bool get cameraUsable =>
       camera.hasFrame && _modelReady && _cameraProblem == null;
@@ -188,14 +197,19 @@ extension CaptureSessions on FlipController {
   void _captureTick(Timer timer) {
     final ms = _sessionTime?.elapsedMilliseconds;
     final progress = _progress;
-    if (ms == null || progress == null || _replacing) return;
+    if (ms == null || progress == null || _replacing || captureSavePending) {
+      return;
+    }
     _reconcile(ms);
+    if (captureSavePending) return;
     if (progress.timeExpired(ms)) {
       _interruptMeasurements(ms);
+      if (captureSavePending) return;
       progress.timeUp(ms);
     }
     if (_currentMode != null) {
       _storeDecisions(_fusion?.expire(ms) ?? []);
+      if (captureSavePending) return;
       if (progress.acceptsAt(ms) &&
           ms >= _armAfter &&
           ms - (_lastFrameAt ?? -1000) >= 60) {
@@ -228,29 +242,38 @@ extension CaptureSessions on FlipController {
   }
 
   void resume() {
-    if (session == null) return;
+    if (session == null || captureSavePending) return;
     _manuallyPaused = false;
     _reconcile(_sessionTime!.elapsedMilliseconds);
     _changed();
   }
 
-  void forfeitTurn() {
+  Future<void> forfeitTurn() async {
     final progress = _progress;
-    if (progress == null || progress.current == null) return;
+    if (progress == null || progress.current == null || captureSavePending) {
+      return;
+    }
     final ms = _sessionTime!.elapsedMilliseconds;
     _interruptMeasurements(ms);
-    progress.forfeit(ms);
-    _appendLiveLog(_sessionLog!.copyWith(forfeits: progress.forfeits));
-    if (progress.completed) {
-      unawaited(_finishFromCapture(SessionEnd.interrupted));
-    }
-    _changed();
+    await retryCaptureSave();
+    final draft = progress.copy()..forfeit(ms);
+    final log = _sessionLog!.copyWith(forfeits: draft.forfeits);
+    await _stageCapture((data) => _withLog(data, log), () {
+      _sessionLog = data.sessions.firstWhere((item) => item.id == log.id);
+      _progress = draft;
+    });
+    if (draft.completed) await finish(reason: SessionEnd.interrupted);
   }
 
-  Future<PracticeSession?> finish({
-    SessionEnd reason = SessionEnd.stopped,
-  }) async {
+  Future<PracticeSession?> finish({SessionEnd reason = SessionEnd.stopped}) =>
+      _finishing ??= _finish(reason).whenComplete(() {
+        _finishing = null;
+        _changed();
+      });
+
+  Future<PracticeSession?> _finish(SessionEnd reason) async {
     final ended = session;
+    await retryCaptureSave();
     final log = _sessionLog;
     if (ended == null || log == null) {
       await _writes;
@@ -258,16 +281,24 @@ extension CaptureSessions on FlipController {
     }
     final ms = _sessionTime!.elapsedMilliseconds;
     _interruptMeasurements(ms);
-    final at = log.started.add(Duration(milliseconds: ms));
+    await retryCaptureSave();
     final completed = log.copyWith(
-      ended: at,
+      ended: log.started.add(Duration(milliseconds: ms)),
       end: reason,
       elapsedMs: _progress!.elapsed(ms).clamp(0, 86400000),
       forfeits: _progress!.forfeits,
     );
+    await _stageCapture(
+      (data) => _withLog(data, completed),
+      () => _commitFinish(completed.id),
+      announce: true,
+    );
+    return ended;
+  }
+
+  void _commitFinish(String id) {
+    final completed = data.sessions.firstWhere((item) => item.id == id);
     _clearSession();
-    _changed();
-    await _write((data) => _withLog(data, completed), announce: true);
     _lastSession = completed;
     if (completed.plan.competitive && !_disposed) {
       final winner = winnerOf(completed, data.records);
@@ -278,37 +309,115 @@ extension CaptureSessions on FlipController {
         _events.add(
           AppEvent(
             notice: notify ? Notice.match : null,
-            detail: winner?.name,
+            detail: winner?.anonymous == true && preferences.language == 'ja'
+                ? '削除済みプレイヤー'
+                : winner?.name,
             sound: sound ? AppSound.victory : null,
           ),
         );
       }
     }
-    _changed();
-    return ended;
   }
 
-  FlipData _withLog(FlipData data, SessionLog log) => data.copyWith(
-    sessions: [
-      for (final item in data.sessions) item.id == log.id ? log : item,
-    ],
-  );
-
-  void _appendLiveLog(SessionLog log) {
-    _sessionLog = log;
-    _queueCaptureSave((data) => _withLog(data, log));
+  SessionLog _storedSession(FlipData data, SessionLog log) {
+    final current = data.sessions
+        .where((item) => item.id == log.id)
+        .firstOrNull;
+    if (current == null || !current.started.isAtSameMomentAs(log.started)) {
+      throw const CaptureException(CaptureIssue.storage);
+    }
+    return current;
   }
 
-  void _queueCaptureSave(
-    FlipData Function(FlipData) change, {
+  FlipData _withLog(FlipData data, SessionLog log) {
+    final current = _storedSession(data, log);
+    if (current.ended != null) {
+      if (log.ended != null &&
+          current.ended!.isAtSameMomentAs(log.ended!) &&
+          current.end == log.end) {
+        return data;
+      }
+      throw const CaptureException(CaptureIssue.storage);
+    }
+    // The committed row may have been updated in another tab, such as when
+    // removing a player's identity. Only replace the fields capture owns.
+    final updated = current.copyWith(
+      ended: log.ended,
+      end: log.end,
+      elapsedMs: log.elapsedMs,
+      changes: log.changes,
+      forfeits: log.forfeits,
+    );
+    return data.copyWith(
+      sessions: [
+        for (final item in data.sessions)
+          identical(item, current) ? updated : item,
+      ],
+    );
+  }
+
+  Future<void> _stageCapture(
+    FlipData Function(FlipData) apply,
+    void Function() commit, {
     bool announce = false,
   }) {
+    if (_pendingCapture != null) {
+      throw StateError('Capture write already pending');
+    }
+    _pendingCapture = _CaptureWrite(data, apply, commit, announce);
+    final work = retryCaptureSave();
+    _changed();
+    return work;
+  }
+
+  Future<BackupSaveResult> exportUnsavedCapture() {
+    final pending = _pendingCapture;
+    if (pending == null) throw const CaptureException(CaptureIssue.storage);
+    return writeBackup(
+      pending.apply(pending.base),
+      'bottleflip-backup-unsaved-${now.millisecondsSinceEpoch}.json',
+    );
+  }
+
+  Future<void> retryCaptureSave() {
+    final pending = _pendingCapture;
+    if (pending == null) return Future.value();
+    return _captureWrite ??= _commitCapture(pending).whenComplete(() {
+      _captureWrite = null;
+      _changed();
+    });
+  }
+
+  Future<void> _commitCapture(_CaptureWrite pending) async {
+    try {
+      try {
+        await _write(pending.apply, announce: pending.announce);
+      } on SnapshotConflict {
+        // Reapply the same IDs to the refreshed base. The reducer fences a
+        // deleted or replaced session and skips a previously committed row.
+        await _write(pending.apply, announce: pending.announce);
+      }
+    } catch (_) {
+      _sessionTime?.stop();
+      _captureSaveFailed = true;
+      rethrow;
+    }
+    final wasStopped = _captureSaveFailed;
+    _captureSaveFailed = false;
+    _pendingCapture = null;
+    if (_disposed) return;
+    pending.commit();
+    if (_sessionTime case final clock? when wasStopped) {
+      _setMode(_currentMode);
+      _armAfter = max(_armAfter, clock.elapsedMilliseconds + 750);
+      clock.start();
+    }
+  }
+
+  void _observeCaptureWrite(Future<void> work) {
     unawaited(
-      _write(change, announce: announce).catchError((Object error) {
-        if (!_disposed) {
-          _events.add(AppEvent(error: error));
-          if (session != null) pause();
-        }
+      work.catchError((Object error) {
+        if (!_disposed) _events.add(AppEvent(error: error));
       }),
     );
   }
@@ -321,7 +430,12 @@ extension CaptureSessions on FlipController {
   void _reconcile(int ms) {
     final log = _sessionLog;
     final progress = _progress;
-    if (log == null || progress == null || progress.completed) return;
+    if (log == null ||
+        progress == null ||
+        progress.completed ||
+        captureSavePending) {
+      return;
+    }
     final next = _manuallyPaused
         ? null
         : log.preference.resolve(
@@ -344,24 +458,31 @@ extension CaptureSessions on FlipController {
     if (_flightActive) {
       _interruptMeasurements(ms);
       _armAfter = max(_armAfter, ms + 750);
+      if (captureSavePending) return;
     }
+    final draft = progress.copy();
     if (next == null) {
-      progress.pause(ms);
+      draft.pause(ms);
     } else if (before == null) {
-      progress.resume(ms, settling: true);
+      draft.resume(ms, settling: true);
     }
-    _setMode(next);
-    _appendLiveLog(
-      log.copyWith(
-        changes: [
-          ...log.changes,
-          CaptureChange(log.started.add(Duration(milliseconds: ms)), next),
-        ],
-        elapsedMs: progress.elapsed(ms).clamp(0, 86400000),
-      ),
+    final updated = log.copyWith(
+      changes: [
+        ...log.changes,
+        CaptureChange(log.started.add(Duration(milliseconds: ms)), next),
+      ],
+      elapsedMs: draft.elapsed(ms).clamp(0, 86400000),
     );
-    if (!_disposed) _events.add(AppEvent(modeChanged: true, activeMode: next));
-    _changed();
+    _observeCaptureWrite(
+      _stageCapture((data) => _withLog(data, updated), () {
+        _sessionLog = data.sessions.firstWhere((row) => row.id == log.id);
+        _progress = draft;
+        _setMode(next);
+        if (!_disposed) {
+          _events.add(AppEvent(modeChanged: true, activeMode: next));
+        }
+      }),
+    );
   }
 
   void _interruptMeasurements(int ms) {
@@ -429,7 +550,12 @@ extension CaptureSessions on FlipController {
           .where((item) => item.valid)
           .take(8)
           .toList();
-      if (_disposed || _replacing || !identical(_vision, tracker)) return;
+      if (_disposed ||
+          _replacing ||
+          captureSavePending ||
+          !identical(_vision, tracker)) {
+        return;
+      }
       _targets = detections;
       final reading = tracker.update(detections, ms);
       if (reading != null) _feed(reading);
@@ -461,6 +587,7 @@ extension CaptureSessions on FlipController {
     final detector = _motion;
     final nowMs = _sessionTime?.elapsedMilliseconds;
     if (_replacing ||
+        captureSavePending ||
         detector == null ||
         nowMs == null ||
         nowMs < _armAfter ||
@@ -475,7 +602,7 @@ extension CaptureSessions on FlipController {
 
   void _feed(SourceReading reading) {
     final fusion = _fusion;
-    if (fusion == null || _replacing) return;
+    if (fusion == null || _replacing || captureSavePending) return;
     _storeDecisions(fusion.add(reading, _sessionTime!.elapsedMilliseconds));
   }
 
@@ -488,30 +615,32 @@ extension CaptureSessions on FlipController {
         log == null ||
         mode == null ||
         progress == null ||
-        _replacing) {
+        _replacing ||
+        _pendingCapture != null) {
       return;
     }
+    if (decisions.isEmpty) return;
+    final records = <FlipRecord>[];
+    final draft = progress.copy();
+    final ms = _sessionTime!.elapsedMilliseconds;
+    var lastEnd = _lastJudgmentEnd;
+    var armAfter = _armAfter;
     for (final decision in decisions) {
       final readings = decision.evidence.readings;
       final first = readings.map((item) => item.startMs).reduce(min);
       final end = readings.map((item) => item.endMs).reduce(max);
-      final ms = _sessionTime!.elapsedMilliseconds;
-      if (first < _armAfter ||
-          end <= _lastJudgmentEnd + 100 ||
-          !progress.acceptsAt(first)) {
+      if (first < armAfter || end <= lastEnd + 100 || !draft.acceptsAt(first)) {
         continue;
       }
-      _lastJudgmentEnd = max(end, _lastJudgmentEnd);
-      final rival = progress.current;
+      lastEnd = max(end, lastEnd);
+      final rival = draft.current;
       final record = FlipRecord(
         id: _id(),
         at: log.started.add(Duration(milliseconds: first)),
         sessionId: active.id,
         playerId: rival == null ? active.playerId : rival.playerId,
         competitorId: rival?.id,
-        turnElapsedMs: rival == null
-            ? null
-            : progress.turnElapsed(min(ms, end)),
+        turnElapsedMs: rival == null ? null : draft.turnElapsed(min(ms, end)),
         mode: mode,
         original: decision.outcome,
         engineVersion: 'capture-3',
@@ -520,21 +649,48 @@ extension CaptureSessions on FlipController {
         bottleName: active.bottle?.name,
         waterMl: active.waterMl,
       );
-      progress.accept(record.outcome, ms);
-      if (rival != progress.current && _currentMode != null) {
-        _armAfter = ms + 750;
-        _setMode(mode);
-      }
-      _queueCaptureSave(
-        (data) => data.copyWith(
-          records: [
-            ...data.records,
-            record.assign(player(record.playerId)?.id),
-          ],
-        ),
-        announce: record.outcome.isAttempt,
-      );
+      records.add(record);
+      draft.accept(record.outcome, ms);
+      if (rival != draft.current) armAfter = ms + 750;
     }
+    if (records.isEmpty) return;
+    final ids = records.map((row) => row.id).toSet();
+    _observeCaptureWrite(
+      _stageCapture(
+        (data) {
+          final stored = _storedSession(data, log);
+          final alreadyStored = data.records
+              .where((row) => ids.contains(row.id))
+              .map((row) => row.id)
+              .toSet();
+          if (alreadyStored.length == ids.length) return data;
+          if (stored.ended != null) {
+            throw const CaptureException(CaptureIssue.storage);
+          }
+          return data.copyWith(
+            records: [
+              ...data.records,
+              for (final row in records)
+                if (!alreadyStored.contains(row.id))
+                  row.assign(
+                    data.players.any((p) => p.id == row.playerId)
+                        ? row.playerId
+                        : null,
+                  ),
+            ],
+          );
+        },
+        () {
+          _progress = draft;
+          _lastJudgmentEnd = lastEnd;
+          if (draft.current != progress.current) {
+            _armAfter = max(armAfter, _sessionTime!.elapsedMilliseconds + 750);
+            _setMode(mode);
+          }
+        },
+        announce: records.any((record) => record.outcome.isAttempt),
+      ),
+    );
   }
 
   void _onCameraFault(CaptureIssue issue) {

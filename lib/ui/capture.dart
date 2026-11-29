@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../domain/analytics.dart';
 import '../domain/models.dart';
+import '../services/backups.dart';
 import '../services/capture_ports.dart';
 import '../services/controller.dart';
 import '../services/vision.dart';
@@ -387,9 +388,18 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
       final zoom = camera.zoomRange;
       final quality = camera.qualityOptions;
       return PopScope(
-        canPop: _leave || !_busy && !camera.recording,
+        canPop: _leave || !_busy && !camera.recording && active == null,
         onPopInvokedWithResult: (didPop, _) async {
-          if (didPop || _busy || !camera.recording) return;
+          if (didPop || _busy) return;
+          if (!camera.recording) {
+            await _run(() async {
+              await _close();
+              if (!context.mounted) return;
+              setState(() => _leave = true);
+              Navigator.pop(context);
+            });
+            return;
+          }
           final confirmed = await confirm(
             context,
             context.t('録画を破棄', 'Discard recording'),
@@ -471,6 +481,53 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                       ),
                     ),
                     const SizedBox(height: 12),
+                    if (controller.captureSaveFailed) ...[
+                      Text(
+                        context.t(
+                          '未保存の計測があります。空き容量を確保して保存を再試行してください。',
+                          'Measurement is awaiting storage. Free storage and retry saving.',
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: _busy
+                            ? null
+                            : () => _run(controller.retryCaptureSave),
+                        icon: const Icon(Icons.save_outlined),
+                        label: Text(
+                          context.t('計測の保存を再試行', 'Retry saving measurement'),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _busy
+                            ? null
+                            : () => _run(() async {
+                                final result = await controller
+                                    .exportUnsavedCapture();
+                                if (!context.mounted ||
+                                    result == BackupSaveResult.cancelled) {
+                                  return;
+                                }
+                                message(
+                                  context,
+                                  result == BackupSaveResult.saved
+                                      ? context.t(
+                                          '未保存の計測を含むバックアップを保存しました',
+                                          'Backup with unsaved measurements saved',
+                                        )
+                                      : context.t(
+                                          'ダウンロードを開始しました。保存先を確認してください。',
+                                          'Download started. Check the destination.',
+                                        ),
+                                );
+                              }),
+                        child: Text(
+                          context.t(
+                            '未保存の計測をバックアップ',
+                            'Back up unsaved measurements',
+                          ),
+                        ),
+                      ),
+                    ],
                     if (active != null) ...[
                       StatusPill(
                         controller.currentMode == null
@@ -486,8 +543,8 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                       if (controller.currentCompetitor case final current?) ...[
                         Text(
                           context.t(
-                            '現在のプレイヤー ${current.name}',
-                            'Current player ${current.name}',
+                            '現在のプレイヤー ${context.competitorName(current)}',
+                            'Current player ${context.competitorName(current)}',
                           ),
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
@@ -504,19 +561,19 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                           current: current,
                         ),
                         TextButton(
-                          onPressed: _busy
+                          onPressed: _busy || controller.captureSavePending
                               ? null
                               : () async {
                                   if (await confirm(
                                         context,
                                         context.t('対戦から離脱', 'Withdraw'),
                                         context.t(
-                                          '${current.name} の残りターンを終了します。',
-                                          'End remaining turns for ${current.name}.',
+                                          '${context.competitorName(current)} の残りターンを終了します。',
+                                          'End remaining turns for ${context.competitorName(current)}.',
                                         ),
                                       ) &&
                                       context.mounted) {
-                                    controller.forfeitTurn();
+                                    await _run(controller.forfeitTurn);
                                   }
                                 },
                           child: Text(context.t('プレイヤーを離脱', 'Withdraw player')),
@@ -527,7 +584,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                         runSpacing: 8,
                         children: [
                           OutlinedButton(
-                            onPressed: _busy
+                            onPressed: _busy || controller.captureSavePending
                                 ? null
                                 : (controller.manuallyPaused
                                       ? () => _run(_resume)

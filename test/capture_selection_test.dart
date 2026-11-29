@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:bottleflip/domain/models.dart';
 import 'package:bottleflip/services/capture_ports.dart';
@@ -15,6 +16,7 @@ class _Camera implements CameraPort {
   CaptureIssue? problem;
   int openRequests = 0;
   bool granted = false;
+  bool streamFrames = false;
   @override
   Future<bool> cameraPermissionGranted() async => granted;
 
@@ -29,7 +31,8 @@ class _Camera implements CameraPort {
   @override
   Stream<CaptureIssue> get faults => const Stream.empty();
   @override
-  CameraFrame? frame(int ms) => null;
+  CameraFrame? frame(int ms) =>
+      streamFrames ? CameraFrame(1, 1, Uint8List(4), ms) : null;
 
   @override
   Future<void> open(CameraOptions options) async {
@@ -88,13 +91,30 @@ class _Ble implements BlePort {
 
 class _Inference implements BottleInference, PreparableInference {
   bool fails = false;
+  int? scriptedFlight;
   @override
   Future<void> prepare() async {
     if (fails) throw StateError('Test preparation failure');
   }
 
   @override
-  Future<List<TrackedBottle>> detect(CameraFrame frame) async => [];
+  Future<List<TrackedBottle>> detect(CameraFrame frame) async {
+    final index = scriptedFlight;
+    if (index == null || index > 16) return [];
+    scriptedFlight = index + 1;
+    return [
+      TrackedBottle(
+        x: .4,
+        y: .4,
+        width: .2,
+        height: .3,
+        confidence: .99,
+        inFlight: index < 2,
+        neckDirectionY: index == 0 ? 1 : -1,
+      ),
+    ];
+  }
+
   @override
   Future<void> dispose() async {}
 }
@@ -124,6 +144,60 @@ void main() {
   });
 
   tearDown(() => controller.dispose());
+
+  test('BLE input stays within packet and sample budgets', () {
+    final budget = BleNotificationBudget();
+    expect(
+      List.generate(250, (_) => budget.acceptPacket(500)).where((ok) => ok),
+      hasLength(240),
+    );
+    expect(
+      List.generate(500, (_) => budget.acceptSample()).where((ok) => ok),
+      hasLength(480),
+    );
+    expect(budget.acceptPacket(1000), isTrue);
+    expect(budget.acceptSample(), isTrue);
+  });
+
+  test(
+    'failed judgment preserves the turn and retries one committed record',
+    () async {
+      await controller.startSelected(
+        CapturePreference.camera,
+        null,
+        plan: const SessionPlan(kind: SessionKind.versus),
+        competitors: const [Competitor('a', 'A', 0), Competitor('b', 'B', 1)],
+      );
+      store.failNext = true;
+      model.scriptedFlight = 0;
+      camera.streamFrames = true;
+      final deadline = Stopwatch()..start();
+      while (!controller.captureSaveFailed && deadline.elapsed.inSeconds < 4) {
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      }
+      expect(controller.captureSaveFailed, isTrue);
+      expect(controller.currentCompetitor!.id, 'a');
+      expect(controller.data.records, isEmpty);
+      store.committedConflictNext = true;
+      await Future.wait([
+        controller.retryCaptureSave(),
+        controller.retryCaptureSave(),
+      ]);
+      expect(controller.currentCompetitor!.id, 'b');
+      expect(controller.data.records.single.original, Outcome.upright);
+      expect(controller.data.records.single.competitorId, 'a');
+
+      store.failNext = true;
+      await expectLater(controller.finish(), throwsStateError);
+      expect(controller.session, isNotNull);
+      expect(store.data.sessions.single.ended, isNull);
+      expect(controller.captureSaveFailed, isTrue);
+      await controller.finish();
+      expect(controller.session, isNull);
+      expect(store.data.sessions.single.end, SessionEnd.stopped);
+      expect(store.data.records, hasLength(1));
+    },
+  );
 
   test(
     'automatic starts camera without BLE and switches only after BLE is ready',

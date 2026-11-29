@@ -52,7 +52,10 @@ Future<void> verifyDraftRecovery() async {
       'Wrong chunk sequence',
     );
     step = 'list active';
-    check((await library.list()).isEmpty, 'Active draft was exposed');
+    check(
+      (await library.inspect()).entries.isEmpty,
+      'Active draft was exposed',
+    );
     var rejected = false;
     try {
       await library.delete(id);
@@ -88,7 +91,7 @@ Future<void> verifyDraftRecovery() async {
     }
     await _age(id);
     step = 'read interrupted metadata';
-    final entry = (await library.list()).single;
+    final entry = (await library.inspect()).entries.single;
     check(
       entry.id == id && entry.size == 10 && entry.durationMs == 2000,
       'Incomplete draft metadata',
@@ -108,7 +111,10 @@ Future<void> verifyDraftRecovery() async {
       link.release();
     }
     await library.delete(id);
-    check((await library.list()).isEmpty, 'Deleted draft remained visible');
+    check(
+      (await library.inspect()).entries.isEmpty,
+      'Deleted draft remained visible',
+    );
   } catch (error) {
     throw StateError('$step: $error');
   }

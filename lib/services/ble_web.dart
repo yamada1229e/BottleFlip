@@ -80,11 +80,17 @@ class _BrowserBle implements BlePort {
       final device = await bluetooth
           .requestDevice(
             {
-                  'acceptAllDevices': true,
-                  'optionalServices': {
-                    'battery_service',
-                    ..._profiles.map((profile) => profile.service),
-                  }.toList(),
+                  if (_profiles.isEmpty)
+                    'acceptAllDevices': true
+                  else
+                    'filters': [
+                      for (final service
+                          in _profiles.map((row) => row.service).toSet())
+                        {
+                          'services': [service],
+                        },
+                    ],
+                  'optionalServices': ['battery_service'],
                 }.jsify()!
                 as JSObject,
           )
@@ -173,7 +179,10 @@ class _BrowserBle implements BlePort {
       await characteristic.startNotifications().toDart;
       if (_disposed || generation != _generation || !server.connected) return;
       _characteristic = characteristic;
+      final budget = BleNotificationBudget();
+      final clock = Stopwatch()..start();
       _onSample = ((web.Event _) {
+        if (!budget.acceptPacket(clock.elapsedMilliseconds)) return;
         final view = characteristic.value?.toDart;
         if (view == null || view.lengthInBytes > 4096 || _disposed) return;
         try {
@@ -182,6 +191,7 @@ class _BrowserBle implements BlePort {
             view.lengthInBytes,
           );
           for (final sample in profile.decode(bytes).take(128)) {
+            if (!budget.acceptSample()) break;
             if (sample.valid) _samples.add(sample);
           }
         } catch (_) {

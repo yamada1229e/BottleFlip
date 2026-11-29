@@ -27,7 +27,7 @@ class _Bootstrap extends StatefulWidget {
 }
 
 class _BootstrapState extends State<_Bootstrap> {
-  final _store = LocalFlipStore();
+  final _store = createLocalFlipStore();
   late Future<FlipController> _load = _create();
   FlipController? _controller;
   bool _recovering = false;
@@ -115,6 +115,7 @@ class _BootstrapState extends State<_Bootstrap> {
       return controller;
     }
     _controller = controller;
+    unawaited(controller.reconcileVideoCredits());
     controller.addListener(_considerStoredText);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _considerStoredText();
@@ -140,7 +141,7 @@ class _BootstrapState extends State<_Bootstrap> {
           '保存データを置き換えます。\nReplace the locally saved data.',
         ),
         SnapshotWrite.undoRestore => (
-          _store.loadPrevious(),
+          await _store.loadPrevious(),
           '復元を取り消す / Undo restore',
           '前回の復元前に戻します。\nReturn to the data before the last restore.',
         ),

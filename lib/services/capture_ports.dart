@@ -156,9 +156,60 @@ class MediaLink {
   final void Function() release;
 }
 
+class VideoProblem {
+  const VideoProblem(this.id, {this.draft = false});
+  final String? id;
+  final bool draft;
+}
+
+class VideoCatalog {
+  const VideoCatalog(this.entries, this.problems);
+  final List<VideoEntry> entries;
+  final List<VideoProblem> problems;
+}
+
+class VideoChange {
+  const VideoChange(this.id, this.revision, this.credit);
+  final String id, revision;
+  final VideoCredit? credit;
+}
+
+FlipData applyVideoCredits(FlipData data, List<VideoChange> changes) {
+  if (changes.isEmpty) return data;
+  final credits = {for (final row in data.journal.videos) row.id: row};
+  final players = data.players.map((row) => row.id).toSet();
+  var changed = false;
+  for (final change in changes) {
+    final credit = change.credit;
+    if (credit == null) {
+      changed |= credits.remove(change.id) != null;
+    } else {
+      final owner = players.contains(credit.playerId) ? credit.playerId : null;
+      final current = credits[change.id];
+      if (current?.at != credit.at ||
+          current?.playerId != owner ||
+          current?.clip != credit.clip) {
+        credits[change.id] = VideoCredit(
+          change.id,
+          credit.at,
+          owner,
+          credit.clip,
+        );
+        changed = true;
+      }
+    }
+  }
+  return changed
+      ? data.copyWith(journal: data.journal.copyWith(videos: credits.values))
+      : data;
+}
+
 abstract interface class VideoLibrary {
   bool get supported;
-  Future<List<VideoEntry>> list();
+  Future<VideoCatalog> inspect();
+  Future<void> downloadRecovery(VideoProblem problem);
+  Future<List<VideoChange>> pendingChanges();
+  Future<void> markChangesApplied(List<VideoChange> changes);
   Future<MediaLink> play(String id);
   Future<void> download(String id);
   bool get canCut;
@@ -245,6 +296,22 @@ abstract interface class BleProfile {
   String get notifications;
   bool matches(String name);
   Iterable<MotionSample> decode(Uint8List packet);
+}
+
+class BleNotificationBudget {
+  int _second = -1;
+  int _packets = 0, _samples = 0;
+
+  bool acceptPacket(int elapsedMs) {
+    final second = elapsedMs ~/ 1000;
+    if (second != _second) {
+      _second = second;
+      _packets = _samples = 0;
+    }
+    return _packets++ < 240;
+  }
+
+  bool acceptSample() => _samples++ < 480;
 }
 
 class BleStatus {

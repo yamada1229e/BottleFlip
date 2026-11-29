@@ -8,6 +8,7 @@ import '../domain/analytics.dart';
 import '../domain/competition.dart';
 import '../domain/goals.dart';
 import '../domain/models.dart';
+import 'backups.dart';
 import 'capture_platform.dart';
 import 'capture_ports.dart';
 import 'inference.dart';
@@ -91,6 +92,11 @@ class FlipController extends ChangeNotifier {
   late final StreamSubscription<MotionSample> _samples;
   late final StreamSubscription<CaptureIssue> _cameraFault;
   Future<void> _writes = Future.value();
+  _CaptureWrite? _pendingCapture;
+  Future<void>? _captureWrite;
+  Future<PracticeSession?>? _finishing;
+  bool _captureSaveFailed = false;
+  Future<void>? _videoReconciliation;
   Timer? _tick, _reconnect;
   Stopwatch? _sessionTime;
   final _sampleClock = Stopwatch()..start();
@@ -135,8 +141,19 @@ class FlipController extends ChangeNotifier {
   CaptureMode? get currentMode => _currentMode;
   SessionLog? get lastSession => _lastSession;
   SessionLog? get activeLog => _sessionLog;
-  Competitor? get currentCompetitor => _progress?.current;
+  Competitor? get currentCompetitor {
+    final current = _progress?.current;
+    if (current == null ||
+        current.playerId == null ||
+        player(current.playerId) != null) {
+      return current;
+    }
+    return current.anonymized();
+  }
+
   bool get manuallyPaused => _manuallyPaused;
+  bool get captureSaveFailed => _captureSaveFailed;
+  bool get captureSavePending => _pendingCapture != null || _finishing != null;
   int get sessionElapsedMs =>
       _progress?.elapsed(_sessionTime!.elapsedMilliseconds) ?? 0;
   int get turnElapsedMs =>
@@ -198,14 +215,16 @@ class FlipController extends ChangeNotifier {
   }
 
   Future<void> _write(
-    FlipData Function(FlipData) update, {
+    FutureOr<FlipData> Function(FlipData) update, {
     bool announce = false,
     bool checkGoals = false,
     SnapshotWrite kind = SnapshotWrite.save,
+    String? redactPlayerId,
   }) {
     final work = _writes.then((_) async {
       final previous = _data;
-      var next = update(previous);
+      final result = update(previous);
+      var next = result is FlipData ? result : await result;
       if (identical(next, previous)) return;
       final hits = announce || checkGoals
           ? newGoalHits(next, now).toList()
@@ -224,7 +243,7 @@ class FlipController extends ChangeNotifier {
         );
       }
       try {
-        await _store.save(next, kind: kind);
+        await _store.save(next, kind: kind, redactPlayerId: redactPlayerId);
       } on SnapshotConflict catch (conflict) {
         _data = conflict.latest;
         if (!_disposed) notifyListeners();
@@ -304,17 +323,11 @@ class FlipController extends ChangeNotifier {
   }
 
   Future<void> deletePlayer(String id) async {
-    await _write(
-      (data) => data.copyWith(
-        players: data.players.where((p) => p.id != id),
-        records: data.records.map((r) => r.playerId == id ? r.assign(null) : r),
-        pending: data.pending.map((r) => r.playerId == id ? r.assign(null) : r),
-      ),
-    );
-    if (session?.playerId == id) {
-      session = session?.assign(null);
-      notifyListeners();
-    }
+    await _write((data) => data.withoutPlayer(id), redactPlayerId: id);
+    if (session?.playerId == id) session = session?.assign(null);
+    _sessionLog = _sessionLog?.withoutPlayers((player) => player == id);
+    _lastSession = _lastSession?.withoutPlayers((player) => player == id);
+    _changed();
   }
 
   Future<void> saveBottle({
@@ -445,7 +458,7 @@ class FlipController extends ChangeNotifier {
     int endMs,
   ) async {
     final entry = await videos.cut(source.id, _id(), startMs, endMs);
-    await _creditVideo(entry);
+    await reconcileVideoCredits();
     return entry;
   }
 
@@ -460,15 +473,17 @@ class FlipController extends ChangeNotifier {
       bottleId: related?.bottle?.id ?? bottleId,
       sessionId: related?.id,
     );
-    await _creditVideo(entry);
+    await reconcileVideoCredits();
     return entry;
   }
 
   Future<void> _replace(
-    FlipData Function(FlipData) update,
+    FutureOr<FlipData> Function(FlipData) update,
     SnapshotWrite kind,
   ) async {
-    if (_replacing) throw StateError('Another restore is in progress');
+    if (_replacing || _startingSession || captureSavePending) {
+      throw const CaptureException(CaptureIssue.busy);
+    }
     _replacing = true;
     try {
       await _write(update, kind: kind);

@@ -94,7 +94,7 @@ Future<void> verifyIndexedDbUpgrade([int previousVersion = 1]) async {
     previousVersion,
   );
   try {
-    final store = LocalFlipStore();
+    final store = createLocalFlipStore();
     try {
       await store.load();
       throw StateError('Upgrade should wait for the open legacy connection');
@@ -106,13 +106,13 @@ Future<void> verifyIndexedDbUpgrade([int previousVersion = 1]) async {
       'Current snapshot was lost',
     );
     check(
-      store.loadPrevious().players.single.id == 'previous',
+      (await store.loadPrevious()).players.single.id == 'previous',
       'Undo snapshot was lost',
     );
     if (previousVersion >= 3) {
       await _checkOldVideoStore();
       final library = createVideoLibrary();
-      final entry = (await library.list()).single;
+      final entry = (await library.inspect()).entries.single;
       check(
         entry.id == 'saved-video' && entry.size == 3,
         'Existing recording absent from the new index',
@@ -125,7 +125,7 @@ Future<void> verifyIndexedDbUpgrade([int previousVersion = 1]) async {
       media.release();
       await library.delete(entry.id);
     }
-    for (final legacyVersion in [1, 2, 3, 4]) {
+    for (final legacyVersion in [1, 2, 3, 4, 5]) {
       try {
         final reopened = await openLegacy(null, legacyVersion);
         reopened.close();
@@ -144,12 +144,15 @@ Future<void> verifyIndexedDbUpgrade([int previousVersion = 1]) async {
       refused = true;
     }
     check(refused, 'Closed legacy connection allowed writes');
-    await store.save(store.loadPrevious(), kind: SnapshotWrite.undoRestore);
+    await store.save(
+      await store.loadPrevious(),
+      kind: SnapshotWrite.undoRestore,
+    );
     check(
-      (await LocalFlipStore().load()).players.single.id == 'previous',
+      (await createLocalFlipStore().load()).players.single.id == 'previous',
       'Undo failed after migration',
     );
-    final rival = LocalFlipStore();
+    final rival = createLocalFlipStore();
     await rival.load();
     final upgraded = FlipData(
       bottles: [BottleProfile(id: 'bottle', name: 'Water')],
@@ -164,17 +167,17 @@ Future<void> verifyIndexedDbUpgrade([int previousVersion = 1]) async {
         'Stale tab lost data',
       );
     }
-    final reopened = LocalFlipStore();
+    final reopened = createLocalFlipStore();
     check(
       (await reopened.load()).archiveVersion == 2,
       'New data did not persist',
     );
     check(
-      reopened.loadPrevious().players.single.id == 'previous',
+      (await reopened.loadPrevious()).players.single.id == 'previous',
       'Undo copy lost',
     );
     await reopened.save(
-      reopened.loadPrevious(),
+      await reopened.loadPrevious(),
       kind: SnapshotWrite.undoRestore,
     );
     check((await store.load()).archiveVersion == 1, 'Undo did not restore v1');

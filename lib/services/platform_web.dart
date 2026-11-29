@@ -1,14 +1,21 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:web/web.dart' as web;
 
+import '../domain/models.dart';
 import 'backup_input.dart';
 import 'snapshot.dart';
+import 'storage.dart';
+
+part 'storage_web.dart';
 
 const _store = 'snapshots';
-const _databaseVersion = 5;
+const _databaseVersion = 6;
 const _snapshotKey = 'data';
 const _storedMarker = 'bottleflip-had-snapshot';
 const _timeout = Duration(seconds: 15);
@@ -57,7 +64,12 @@ Future<web.IDBDatabase> _openDatabase() {
       if (!recordings.indexNames.contains('metadata')) {
         recordings.createIndex('metadata', 'info'.toJS);
       }
-      for (final name in ['recordingParts', 'recordingDrafts']) {
+      for (final name in [
+        'recordingParts',
+        'recordingDrafts',
+        _segments,
+        'videoChanges',
+      ]) {
         if (!database.objectStoreNames.contains(name)) {
           database.createObjectStore(name);
         }
@@ -91,30 +103,88 @@ Future<web.IDBDatabase> _openDatabase() {
   return done.future.whenComplete(timer.cancel);
 }
 
-Future<web.IDBTransaction> _transaction({required bool write}) async {
-  for (var attempt = 0; ; attempt++) {
-    final database = await openLocalDatabase();
-    final opening = _database;
-    try {
-      return write
-          ? database.transaction(
-              _store.toJS,
-              'readwrite',
-              web.IDBTransactionOptions(durability: 'strict'),
-            )
-          : database.transaction(_store.toJS);
-    } catch (_) {
-      database.close();
-      if (identical(_database, opening)) _database = null;
-      if (attempt == 1) rethrow;
-    }
+Future<T> runLocalTransaction<T>(
+  List<String> names,
+  bool write,
+  void Function(web.IDBTransaction, void Function(T)) start, {
+  Duration timeout = _timeout,
+}) async {
+  final stores = names.map((name) => name.toJS).toList().toJS;
+  final db = await openLocalDatabase();
+  web.IDBTransaction transaction;
+  try {
+    transaction = _startTransaction(db, stores, write);
+  } catch (_) {
+    db.close();
+    _database = null;
+    transaction = _startTransaction(await openLocalDatabase(), stores, write);
   }
+  final done = Completer<T>();
+  late T value;
+  var supplied = false;
+  final timer = Timer(timeout, () {
+    try {
+      transaction.abort();
+    } catch (_) {}
+    if (!done.isCompleted) {
+      done.completeError(StateError('Local storage transaction timed out'));
+    }
+  });
+  transaction.onabort = ((web.Event _) {
+    if (!done.isCompleted) {
+      done.completeError(StateError('Local storage transaction failed'));
+    }
+  }).toJS;
+  transaction.oncomplete = ((web.Event _) {
+    if (done.isCompleted) return;
+    if (supplied) {
+      done.complete(value);
+    } else {
+      done.completeError(StateError('Missing local transaction result'));
+    }
+  }).toJS;
+  try {
+    start(transaction, (result) {
+      supplied = true;
+      value = result;
+    });
+  } catch (_) {
+    transaction.abort();
+  }
+  return done.future.whenComplete(timer.cancel);
 }
 
-Object? _revision(JSAny? value) {
-  return value.isA<JSString>()
-      ? (value as JSString).toDart
-      : _InvalidSnapshot.value;
+web.IDBTransaction _startTransaction(
+  web.IDBDatabase db,
+  JSArray<JSString> stores,
+  bool write,
+) => write
+    ? db.transaction(
+        stores,
+        'readwrite',
+        web.IDBTransactionOptions(durability: 'strict'),
+      )
+    : db.transaction(stores);
+
+void _readRevision(web.IDBTransaction tx, void Function(Object?) use) {
+  final read = tx.objectStore(_store).openCursor(_snapshotKey.toJS);
+  read.onsuccess = ((web.Event _) {
+    try {
+      final cursor = read.result;
+      if (cursor.isUndefinedOrNull) {
+        use(null);
+        return;
+      }
+      final value = (cursor as web.IDBCursorWithValue).value;
+      use(
+        value.isA<JSString>()
+            ? (value as JSString).toDart
+            : _InvalidSnapshot.value,
+      );
+    } catch (_) {
+      tx.abort();
+    }
+  }).toJS;
 }
 
 bool _hadSnapshot() {
@@ -129,77 +199,8 @@ void _markSnapshot() {
   try {
     web.window.localStorage.setItem(_storedMarker, '1');
   } catch (_) {
-    // IndexedDB is still usable when localStorage access is disabled.
+    // IndexedDB remains usable when access to localStorage is disabled.
   }
-}
-
-Future<T> _withSnapshot<T>(
-  web.IDBTransaction transaction,
-  T Function(Object? revision, web.IDBObjectStore store) action,
-) {
-  final store = transaction.objectStore(_store);
-  final read = store.openCursor(_snapshotKey.toJS);
-  final done = Completer<T>();
-  late T output;
-  void fail() {
-    if (!done.isCompleted) {
-      done.completeError(StateError('Local storage transaction failed'));
-    }
-  }
-
-  final timer = Timer(_timeout, () {
-    try {
-      transaction.abort();
-    } catch (_) {
-      // The transaction may already have ended.
-    }
-    fail();
-  });
-  transaction.oncomplete = ((web.Event _) {
-    if (!done.isCompleted) done.complete(output);
-  }).toJS;
-  transaction.onabort = ((web.Event _) => fail()).toJS;
-  read.onsuccess = ((web.Event _) {
-    try {
-      final cursor = read.result;
-      // A cursor distinguishes an absent key from a stored null, including
-      // on Wasm where JS null and undefined both enter Dart as null.
-      final revision = cursor.isUndefinedOrNull
-          ? null
-          : _revision((cursor as web.IDBCursorWithValue).value);
-      output = action(revision, store);
-    } catch (_) {
-      fail();
-      transaction.abort();
-    }
-  }).toJS;
-  return done.future.whenComplete(timer.cancel);
-}
-
-Future<SnapshotRead> loadSnapshot() async {
-  final revision = await _withSnapshot(
-    await _transaction(write: false),
-    (revision, _) => revision,
-  );
-  if (revision != null) _markSnapshot();
-  return SnapshotRead(
-    revision is String ? revision : null,
-    revision,
-    previouslyStored: revision != null || _hadSnapshot(),
-  );
-}
-
-Future<bool> saveSnapshot(String snapshot, Object? expected) async {
-  final saved = await _withSnapshot(await _transaction(write: true), (
-    revision,
-    store,
-  ) {
-    if (revision != expected) return false;
-    store.put(snapshot.toJS, _snapshotKey.toJS);
-    return true;
-  });
-  if (saved) _markSnapshot();
-  return saved;
 }
 
 const supportsBackupFiles = true;
@@ -224,16 +225,53 @@ Future<void> exportJson(String json, String filename) async {
   _download(blob, filename);
 }
 
-Future<bool> saveBackupFile(Stream<List<int>> bytes, String filename) async {
-  final parts = <JSAny>[
-    await for (final chunk in bytes)
-      (chunk is Uint8List ? chunk : Uint8List.fromList(chunk)).toJS,
-  ];
+@JS('window.showSaveFilePicker')
+external JSPromise<web.FileSystemFileHandle> _showSaveFilePicker(
+  JSObject options,
+);
+
+JSUint8Array _jsBytes(List<int> bytes) =>
+    (bytes is Uint8List ? bytes : Uint8List.fromList(bytes)).toJS;
+
+Future<BackupSaveResult> saveBackupFile(
+  Stream<List<int>> bytes,
+  String filename,
+) async {
+  if (web.window.isSecureContext &&
+      web.window
+          .getProperty<JSAny?>('showSaveFilePicker'.toJS)
+          .isA<JSFunction>()) {
+    final web.FileSystemFileHandle file;
+    try {
+      file = await _showSaveFilePicker(
+        {'suggestedName': filename}.jsify()! as JSObject,
+      ).toDart;
+    } catch (error) {
+      if (error.toString().contains('AbortError')) {
+        return BackupSaveResult.cancelled;
+      }
+      rethrow;
+    }
+    final stream = await file.createWritable().toDart;
+    try {
+      await for (final chunk in bytes) {
+        await stream.write(_jsBytes(chunk)).toDart;
+      }
+      await stream.close().toDart;
+    } catch (_) {
+      try {
+        await stream.abort().toDart;
+      } catch (_) {}
+      rethrow;
+    }
+    return BackupSaveResult.saved;
+  }
+  final parts = <JSAny>[await for (final chunk in bytes) _jsBytes(chunk)];
   _download(
     web.Blob(parts.toJS, web.BlobPropertyBag(type: 'application/json')),
     filename,
   );
-  return true;
+  return BackupSaveResult.downloadStarted;
 }
 
 void _download(web.Blob blob, String filename) {

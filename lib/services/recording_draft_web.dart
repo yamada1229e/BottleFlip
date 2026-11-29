@@ -21,39 +21,16 @@ Future<T> _mediaTransaction<T>(
   bool write,
   void Function(web.IDBTransaction, void Function(T)) action,
 ) async {
-  final database = await openLocalDatabase();
-  final stores = names.map((name) => name.toJS).toList().toJS;
-  final tx = write
-      ? database.transaction(
-          stores,
-          'readwrite',
-          web.IDBTransactionOptions(durability: 'strict'),
-        )
-      : database.transaction(stores);
-  final done = Completer<T>();
-  late T value;
-  tx.oncomplete = ((web.Event _) {
-    if (!done.isCompleted) done.complete(value);
-  }).toJS;
-  tx.onabort = ((web.Event _) {
-    if (!done.isCompleted) {
-      done.completeError(const CaptureException(CaptureIssue.storage));
-    }
-  }).toJS;
   try {
-    action(tx, (result) => value = result);
+    return await runLocalTransaction(
+      names,
+      write,
+      action,
+      timeout: const Duration(seconds: 20),
+    );
   } catch (_) {
-    tx.abort();
+    throw const CaptureException(CaptureIssue.storage);
   }
-  return done.future.timeout(
-    const Duration(seconds: 20),
-    onTimeout: () {
-      try {
-        tx.abort();
-      } catch (_) {}
-      throw const CaptureException(CaptureIssue.storage);
-    },
-  );
 }
 
 Json? _header(JSAny? raw) =>
@@ -75,25 +52,65 @@ void _eraseParts(web.IDBTransaction tx, String id) {
   tx.objectStore(_partsStore).delete(_partRange(id));
 }
 
-Future<List<VideoEntry>> _recoverableDrafts() =>
-    _mediaTransaction([_draftStore], false, (tx, finish) {
-      final req = tx.objectStore(_draftStore).openCursor();
-      final entries = <VideoEntry>[];
-      req.onsuccess = ((web.Event _) {
-        try {
-          if (req.result.isUndefinedOrNull) {
-            finish(entries);
-            return;
-          }
-          final cursor = req.result as web.IDBCursorWithValue;
-          final info = _header(cursor.value)!;
-          if (_staleDraft(info)) entries.add(VideoEntry.fromJson(info));
-          cursor.continue_();
-        } catch (_) {
-          tx.abort();
-        }
-      }).toJS;
-    });
+Future<void> _recoverableDrafts(
+  List<VideoEntry> entries,
+  List<VideoProblem> problems,
+) => _mediaTransaction([_draftStore], false, (tx, finish) {
+  final req = tx.objectStore(_draftStore).openCursor();
+  req.onsuccess = ((web.Event _) {
+    if (req.result.isUndefinedOrNull) {
+      finish(null);
+      return;
+    }
+    final cursor = req.result as web.IDBCursorWithValue;
+    final id = _keyString(cursor.key);
+    try {
+      final raw = (cursor.value as JSString).toDart;
+      final row = _decodeVideo(raw, id);
+      final info = _header(cursor.value)!;
+      final count = info['count'] as int;
+      if (id == null ||
+          !id.startsWith(_draftPrefix) ||
+          count < 1 ||
+          count > _maxParts) {
+        throw const FormatException('Invalid draft metadata');
+      }
+      if (_staleDraft(info)) entries.add(row);
+    } catch (_) {
+      problems.add(VideoProblem(id, draft: true));
+    }
+    cursor.continue_();
+  }).toJS;
+});
+
+void _rawParts(
+  web.IDBTransaction tx,
+  String id,
+  void Function(web.Blob?) finish,
+) {
+  if (!id.startsWith(_draftPrefix)) {
+    finish(null);
+    return;
+  }
+  final request = tx
+      .objectStore(_partsStore)
+      .getAll(_partRange(id), _maxParts + 1);
+  request.onsuccess = ((web.Event _) {
+    try {
+      final parts = (request.result as JSArray<web.Blob>).toDart;
+      if (parts.isEmpty ||
+          parts.length > _maxParts ||
+          parts.fold<int>(0, (bytes, part) => bytes + part.size) >
+              _maxVideoBytes) {
+        finish(null);
+        return;
+      }
+      finish(web.Blob(parts.toJS, web.BlobPropertyBag(type: parts.first.type)));
+    } catch (_) {
+      tx.abort();
+    }
+  }).toJS;
+}
 
 Future<({web.Blob? blob, Json? info})> _readParts(
   String id, {
@@ -251,7 +268,7 @@ class RecordingDraft {
       throw const CaptureException(CaptureIssue.invalidData);
     }
     await _mediaTransaction<void>(
-      [recordingStore, _partsStore, _draftStore],
+      [recordingStore, _partsStore, _draftStore, _changesStore],
       true,
       (tx, finish) {
         _readHeader(tx, id, (head) {
@@ -274,6 +291,7 @@ class RecordingDraft {
                 entry.id.toJS,
               );
           tx.objectStore(_draftStore).delete(id.toJS);
+          _writeVideoChange(tx, entry.id, entry);
           finish(null);
         });
       },

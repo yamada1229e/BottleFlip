@@ -103,7 +103,13 @@ class _NativeVideos implements VideoLibrary {
   @override
   bool get supported => false;
   @override
-  Future<List<VideoEntry>> list() async => [];
+  Future<VideoCatalog> inspect() async => const VideoCatalog([], []);
+  @override
+  Future<void> downloadRecovery(VideoProblem problem) async => throw _error;
+  @override
+  Future<List<VideoChange>> pendingChanges() async => [];
+  @override
+  Future<void> markChangesApplied(List<VideoChange> changes) async {}
   @override
   Future<MediaLink> play(String id) async => throw _error;
   @override

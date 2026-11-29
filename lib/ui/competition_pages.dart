@@ -281,7 +281,10 @@ class SessionResultPage extends StatelessWidget {
                         color: uprightColor,
                       ),
                       title: Text(
-                        context.t('${winner.name} の勝利', '${winner.name} wins'),
+                        context.t(
+                          '${context.competitorName(winner)} の勝利',
+                          '${context.competitorName(winner)} wins',
+                        ),
                       ),
                     ),
                   ),
@@ -365,6 +368,7 @@ class SessionResultPage extends StatelessWidget {
                                       member.id,
                                       member.name,
                                       member.color,
+                                      anonymous: member.anonymous,
                                       playerId: controller
                                           .player(member.playerId)
                                           ?.id,

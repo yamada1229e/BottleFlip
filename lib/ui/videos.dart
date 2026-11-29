@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
@@ -29,7 +30,13 @@ class VideosPage extends StatefulWidget {
 
 class _VideosPageState extends State<VideosPage> {
   VideoLibrary get library => widget.controller.videos;
-  late Future<List<VideoEntry>> _items = library.list();
+  late Future<VideoCatalog> _items = _inspect();
+
+  Future<VideoCatalog> _inspect() {
+    unawaited(widget.controller.reconcileVideoCredits());
+    return library.inspect();
+  }
+
   bool _onlyFavorites = false;
   bool _busy = false;
   Outcome? _outcome;
@@ -55,7 +62,7 @@ class _VideosPageState extends State<VideosPage> {
     if (mounted) {
       setState(() {
         _busy = false;
-        if (refresh) _items = library.list();
+        if (refresh) _items = _inspect();
       });
     }
   }
@@ -82,10 +89,11 @@ class _VideosPageState extends State<VideosPage> {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: Text(context.t('動画ライブラリ', 'Video library'))),
-    body: FutureBuilder<List<VideoEntry>>(
+    body: FutureBuilder<VideoCatalog>(
       future: _items,
       builder: (context, snapshot) {
-        final videos = (snapshot.data ?? const <VideoEntry>[])
+        final problems = snapshot.data?.problems ?? const <VideoProblem>[];
+        final videos = (snapshot.data?.entries ?? const <VideoEntry>[])
             .where(
               (item) =>
                   (widget.relatedSession == null ||
@@ -102,6 +110,38 @@ class _VideosPageState extends State<VideosPage> {
         return PageBody(
           storageKey: 'videos',
           slivers: [
+            SliverList.builder(
+              itemCount: problems.length,
+              itemBuilder: (context, index) {
+                final problem = problems[index];
+                return ListTile(
+                  leading: const Icon(Icons.warning_amber_rounded),
+                  title: Text(
+                    context.t(
+                      '動画 ${index + 1} の情報を読み込めません',
+                      'Video ${index + 1} metadata is unreadable',
+                    ),
+                  ),
+                  subtitle: Text(
+                    problem.id ?? context.t('識別子不明', 'Unknown ID'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: problem.id == null
+                      ? null
+                      : TextButton(
+                          onPressed: _busy
+                              ? null
+                              : () => _run(
+                                  () => library.downloadRecovery(problem),
+                                ),
+                          child: Text(
+                            context.t('元データを保存', 'Save recovered bytes'),
+                          ),
+                        ),
+                );
+              },
+            ),
             SliverList.builder(
               itemCount: videos.length,
               itemBuilder: (context, index) => Padding(
@@ -148,13 +188,20 @@ class _VideosPageState extends State<VideosPage> {
             if (snapshot.hasError) ...[
               Text(context.t('動画を読み込めませんでした', 'Could not load videos')),
               TextButton(
-                onPressed: () => setState(() => _items = library.list()),
+                onPressed: () => setState(() => _items = _inspect()),
                 child: Text(context.t('再試行', 'Retry')),
               ),
             ] else if (!snapshot.hasData)
               const LinearProgressIndicator()
-            else if (videos.isEmpty)
+            else if (videos.isEmpty && problems.isEmpty)
               Text(context.t('動画がありません', 'No matching videos')),
+            if (problems.isNotEmpty)
+              Text(
+                context.t(
+                  '読み込めない動画は端末に残っています。元データを保存して復旧を試せます。',
+                  'Unreadable videos remain on this device. Save their original bytes to attempt recovery.',
+                ),
+              ),
           ],
         );
       },

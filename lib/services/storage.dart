@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../domain/models.dart';
 import 'platform.dart' as platform;
 import 'snapshot.dart';
@@ -7,8 +9,12 @@ enum SnapshotWrite { save, restore, undoRestore, erase }
 abstract interface class FlipStore {
   Future<FlipData> load();
   bool get hasPrevious;
-  FlipData loadPrevious();
-  Future<void> save(FlipData data, {SnapshotWrite kind = SnapshotWrite.save});
+  FutureOr<FlipData> loadPrevious();
+  Future<void> save(
+    FlipData data, {
+    SnapshotWrite kind = SnapshotWrite.save,
+    String? redactPlayerId,
+  });
 }
 
 class SnapshotConflict implements Exception {
@@ -21,15 +27,11 @@ class LocalSnapshotUnavailable implements Exception {
   final bool missing;
 }
 
-class LocalFlipStore implements FlipStore {
-  LocalFlipStore({
-    this._read = platform.loadSnapshot,
-    this._persist = platform.saveSnapshot,
-  });
+FlipStore createLocalFlipStore() => platform.createFlipStore();
 
-  // Only restores need the envelope. An ordinary v1 snapshot can be read
-  // in place, and the active/previous pair is committed in a single write.
-  static const _header = 'bottleflip-local-v2\n';
+class LocalFlipStore implements FlipStore {
+  LocalFlipStore({required this._read, required this._persist});
+
   final Future<SnapshotRead> Function() _read;
   final Future<bool> Function(String, Object?) _persist;
   String? _current, _previous;
@@ -65,20 +67,8 @@ class LocalFlipStore implements FlipStore {
       _usable = true;
       return FlipData();
     }
-    var active = value;
-    if (value.startsWith(_header)) {
-      final divider = value.indexOf('\n', _header.length);
-      if (divider == -1 || divider - _header.length > 10) {
-        throw const FormatException('Invalid local snapshot');
-      }
-      final length = int.tryParse(value.substring(_header.length, divider));
-      final start = divider + 1;
-      if (length == null || length <= 0 || length >= value.length - start) {
-        throw const FormatException('Invalid local snapshot');
-      }
-      active = value.substring(start, start + length);
-      _previous = value.substring(start + length);
-    }
+    final (active, previous) = splitLegacySnapshot(value);
+    _previous = previous;
     final data = FlipData.decodeStored(active);
     _current = active;
     _usable = true;
@@ -89,6 +79,7 @@ class LocalFlipStore implements FlipStore {
   Future<void> save(
     FlipData data, {
     SnapshotWrite kind = SnapshotWrite.save,
+    String? redactPlayerId,
   }) async {
     if (!_revisionKnown) {
       try {
@@ -100,15 +91,20 @@ class LocalFlipStore implements FlipStore {
     if (!_usable && kind == SnapshotWrite.save) {
       throw const LocalSnapshotUnavailable();
     }
-    final previous = switch (kind) {
+    var previous = switch (kind) {
       SnapshotWrite.save => _previous,
       SnapshotWrite.restore => _current ?? _previous,
       SnapshotWrite.undoRestore || SnapshotWrite.erase => null,
     };
+    if (redactPlayerId != null && previous != null) {
+      previous = FlipData.decodeStored(previous)
+          .withoutPlayer(redactPlayerId)
+          .encode();
+    }
     final encoded = data.encode();
     final value = previous == null
         ? encoded
-        : '$_header${encoded.length}\n$encoded$previous';
+        : '$legacySnapshotHeader${encoded.length}\n$encoded$previous';
     if (!await _persist(value, _revision)) {
       throw SnapshotConflict(await load());
     }

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'backup_limits.dart';
@@ -497,6 +498,31 @@ class FlipData {
     preferences: preferences ?? this.preferences,
   );
 
+  FlipData withoutPlayer(String id) {
+    FlipRecord disassociate(FlipRecord row) =>
+        row.playerId == id ? row.assign(null) : row;
+    return copyWith(
+      players: players.where((player) => player.id != id),
+      records: records.map(disassociate),
+      pending: pending.map(disassociate),
+      sessions: sessions.map(
+        (session) => session.withoutPlayers((player) => player == id),
+      ),
+      journal: journal.copyWith(
+        layouts: journal.layouts.where((row) => row.playerId != id),
+        goals: journal.goals.where((row) => row.playerId != id),
+        hits: journal.hits.where((row) => row.playerId != id),
+        schedules: journal.schedules.where((row) => row.playerId != id),
+        announcements: journal.announcements.where((row) => row.playerId != id),
+        videos: journal.videos.map(
+          (row) => row.playerId == id
+              ? VideoCredit(row.id, row.at, null, row.clip)
+              : row,
+        ),
+      ),
+    );
+  }
+
   static FlipData decode(String source) {
     try {
       return _decode(source, importing: true);
@@ -554,7 +580,9 @@ class FlipData {
       pending: parseRecords(pendingItems),
       sessions: _uniqueSessions(
         (json['sessions'] as List? ?? const []).map(
-          (value) => SessionLog.fromJson(value as Json),
+          (value) =>
+              SessionLog.fromJson(value as Json)
+                  .withoutPlayers((id) => !players.containsKey(id)),
         ),
       ),
       journal: ActivityJournal.fromJson(json),

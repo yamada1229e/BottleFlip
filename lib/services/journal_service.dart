@@ -113,27 +113,30 @@ extension PracticeJournal on FlipController {
     }
   }
 
-  Future<void> _creditVideo(VideoEntry entry) => _write((data) {
-    if (data.journal.videos.any((item) => item.id == entry.id)) return data;
-    final credit = VideoCredit(
-      entry.id,
-      entry.created,
-      entry.playerId,
-      entry.sourceVideoId != null,
-    );
-    return data.copyWith(
-      journal: data.journal.copyWith(videos: [...data.journal.videos, credit]),
-    );
-  }, announce: true);
+  Future<void> reconcileVideoCredits() {
+    if (_disposed || !videos.supported) return Future.value();
+    final work = (_videoReconciliation ?? Future<void>.value()).then((_) async {
+      if (_disposed) return;
+      try {
+        var applied = <VideoChange>[];
+        await _write((data) async {
+          applied = await videos.pendingChanges();
+          return applyVideoCredits(data, applied);
+        }, announce: true);
+        if (applied.isNotEmpty) await videos.markChangesApplied(applied);
+      } catch (_) {
+        // The media operation already committed its receipt. A future
+        // reconciliation can finish it by the same ID after storage recovers.
+      }
+    });
+    _videoReconciliation = work;
+    return work.whenComplete(() {
+      if (identical(_videoReconciliation, work)) _videoReconciliation = null;
+    });
+  }
 
   Future<void> deleteVideo(String id) async {
     await videos.delete(id);
-    await _write(
-      (data) => data.copyWith(
-        journal: data.journal.copyWith(
-          videos: data.journal.videos.where((item) => item.id != id),
-        ),
-      ),
-    );
+    await reconcileVideoCredits();
   }
 }

@@ -2,7 +2,10 @@ import 'dart:convert';
 
 import '../domain/backup_limits.dart';
 import '../domain/models.dart';
+import 'backup_input.dart';
 import 'platform.dart' as platform;
+
+export 'backup_input.dart' show BackupSaveResult;
 
 Future<FlipData?> readBackup({
   bool clipboard = false,
@@ -45,5 +48,5 @@ class _ImportCancelled implements Exception {
   const _ImportCancelled();
 }
 
-Future<bool> writeBackup(FlipData data, String filename) =>
+Future<BackupSaveResult> writeBackup(FlipData data, String filename) =>
     platform.saveBackupFile(BackupStream.write(data), filename);

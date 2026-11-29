@@ -80,19 +80,36 @@ class SessionPlan {
 }
 
 class Competitor {
-  const Competitor(this.id, this.name, this.color, {this.playerId});
+  const Competitor(
+    this.id,
+    this.name,
+    this.color, {
+    this.playerId,
+    this.anonymous = false,
+  });
   final String id, name;
   final int color;
   final String? playerId;
+  final bool anonymous;
+
+  Competitor anonymized() =>
+      Competitor(id, 'Deleted player', color, anonymous: true);
 
   factory Competitor.fromJson(Json json) => Competitor(
     _id(json['id']),
     _text(json['name'], 32),
     _intRange(json['color'], 0, 7),
     playerId: _optionalId(json['player']),
+    anonymous: json['anonymous'] as bool? ?? false,
   );
 
-  Json toJson() => {'id': id, 'name': name, 'color': color, 'player': playerId};
+  Json toJson() => {
+    'id': id,
+    'name': name,
+    'color': color,
+    'player': playerId,
+    if (anonymous) 'anonymous': true,
+  };
 }
 
 class CaptureChange {
@@ -165,6 +182,32 @@ class SessionLog {
     competitors: competitors,
     forfeits: forfeits ?? this.forfeits,
   );
+
+  SessionLog withoutPlayers(bool Function(String id) removed) {
+    bool matches(String? id) => id != null && removed(id);
+    if (!matches(playerId) &&
+        !competitors.any((member) => matches(member.playerId))) {
+      return this;
+    }
+    return SessionLog(
+      id: id,
+      started: started,
+      plan: plan,
+      preference: preference,
+      playerId: matches(playerId) ? null : playerId,
+      bottleId: bottleId,
+      waterMl: waterMl,
+      ended: ended,
+      end: end,
+      elapsedMs: elapsedMs,
+      changes: changes,
+      forfeits: forfeits,
+      competitors: [
+        for (final member in competitors)
+          matches(member.playerId) ? member.anonymized() : member,
+      ],
+    );
+  }
 
   factory SessionLog.fromJson(Json json) {
     final started = _archiveDate(json['start']);

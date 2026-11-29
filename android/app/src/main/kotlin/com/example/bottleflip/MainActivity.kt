@@ -21,6 +21,7 @@ class MainActivity : FlutterActivity() {
         const val backupPickerRequest = 7214
     }
 
+    private val backupDirectory get() = File(cacheDir, "bottleflip-exports")
     private val backupLock = Any()
     @Volatile private var backupInput: InputStream? = null
     private var backupResult: MethodChannel.Result? = null
@@ -75,7 +76,7 @@ class MainActivity : FlutterActivity() {
         )
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
-                "directory" -> result.success(cacheDir.path)
+                "directory" -> result.success(backupDirectory.path)
                 "open", "export" -> runOnUiThread {
                     showBackupPicker(call.arguments as? String, result, call.method == "export")
                 }
@@ -113,7 +114,7 @@ class MainActivity : FlutterActivity() {
                 .addCategory(Intent.CATEGORY_OPENABLE)
             if (exporting) {
                 val file = File(requireNotNull(path)).canonicalFile
-                require(file.parentFile?.parentFile == cacheDir.canonicalFile &&
+                require(file.parentFile?.parentFile == backupDirectory.canonicalFile &&
                     file.parentFile?.name?.startsWith("bottleflip-export-") == true && file.isFile)
                 backupExport = file
                 intent.type = "application/json"
@@ -158,7 +159,7 @@ class MainActivity : FlutterActivity() {
                     }
                     runOnUiThread { finishBackup(result) { result.success(mapOf("length" to size)) } }
                 } else {
-                    checkNotNull(contentResolver.openOutputStream(uri, "w")).use { output ->
+                    checkNotNull(contentResolver.openOutputStream(uri, "wt")).use { output ->
                         export.inputStream().use { input -> input.copyTo(output, 64 * 1024) }
                     }
                     runOnUiThread { finishBackup(result) { result.success(true) } }

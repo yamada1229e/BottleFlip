@@ -7,6 +7,7 @@ class MemoryStore implements FlipStore {
   FlipData data = FlipData();
   FlipData? previous;
   bool failNext = false;
+  bool committedConflictNext = false;
   @override
   Future<FlipData> load() async => data;
   @override
@@ -18,6 +19,7 @@ class MemoryStore implements FlipStore {
   Future<void> save(
     FlipData value, {
     SnapshotWrite kind = SnapshotWrite.save,
+    String? redactPlayerId,
   }) async {
     if (failNext) {
       failNext = false;
@@ -32,7 +34,14 @@ class MemoryStore implements FlipStore {
       case SnapshotWrite.undoRestore || SnapshotWrite.erase:
         previous = null;
     }
+    if (redactPlayerId != null) {
+      previous = previous?.withoutPlayer(redactPlayerId);
+    }
     data = next;
+    if (committedConflictNext) {
+      committedConflictNext = false;
+      throw SnapshotConflict(next);
+    }
   }
 }
 
@@ -58,6 +67,65 @@ FlipRecord legacyRecord() => FlipRecord(
 );
 
 void main() {
+  test('deleting a player anonymizes history and the undo copy', () async {
+    final player = const Player('person', 'Synthetic Person', 0, 0);
+    final opponent = const Player('other', 'Opponent', 1, 0);
+    final start = DateTime.utc(2026);
+    final old = FlipData(
+      players: [player, opponent],
+      sessions: [
+        SessionLog(
+          id: 'match',
+          started: start,
+          ended: start.add(const Duration(seconds: 5)),
+          end: SessionEnd.completed,
+          preference: CapturePreference.camera,
+          plan: const SessionPlan(kind: SessionKind.versus),
+          competitors: [
+            Competitor('a', player.name, 0, playerId: player.id),
+            Competitor('b', opponent.name, 1, playerId: opponent.id),
+          ],
+        ),
+      ],
+      records: [
+        FlipRecord(
+          id: 'flip',
+          at: start,
+          sessionId: 'match',
+          playerId: player.id,
+          competitorId: 'a',
+          mode: CaptureMode.camera,
+          original: Outcome.cap,
+        ),
+      ],
+      journal: ActivityJournal(
+        videos: [VideoCredit('video', start, player.id, false)],
+      ),
+    );
+    final store = MemoryStore()..data = old;
+    final controller = FlipController(store: store, data: old);
+    addTearDown(controller.dispose);
+    await controller.restore(
+      old.copyWith(preferences: const Preferences(language: 'en')),
+    );
+    await controller.deletePlayer(player.id);
+    void checkData(FlipData data) {
+      final stored = data.sessions.single.competitors;
+      expect(stored.first.anonymous, isTrue);
+      expect(stored.first.id, 'a');
+      expect(stored.last.name, opponent.name);
+      expect(data.records.single.competitorId, 'a');
+      expect(data.records.single.outcome, Outcome.cap);
+      expect(data.records.single.playerId, isNull);
+      expect(data.journal.videos.single.playerId, isNull);
+      expect(data.encode(), isNot(contains(player.name)));
+    }
+
+    checkData(controller.data);
+    await controller.undoRestore();
+    checkData(controller.data);
+  });
+
   late MemoryStore store;
   late FlipController controller;
 

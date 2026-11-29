@@ -44,6 +44,9 @@ extension DesignContext on BuildContext {
     return hsl.withLightness(math.min(hsl.lightness, 0.25)).toColor();
   }
 
+  String competitorName(Competitor member) =>
+      member.anonymous ? t('削除済みプレイヤー', 'Deleted player') : member.name;
+
   String outcome(Outcome result) => switch (result) {
     Outcome.upright => t('通常成功', 'Upright'),
     Outcome.cap => t('キャップ成功', 'Cap landing'),
@@ -263,7 +266,10 @@ class PageBody extends StatelessWidget {
             SliverPadding(
               padding: EdgeInsets.fromLTRB(gutter, 23, gutter, 32),
               sliver: SliverMainAxisGroup(
-                slivers: [SliverList.list(children: children), ...slivers],
+                slivers: [
+                  SliverList.list(children: children),
+                  ...slivers,
+                ],
               ),
             ),
           ],

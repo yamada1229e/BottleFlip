@@ -63,7 +63,10 @@ import UniformTypeIdentifiers
 
   private var backupResult: FlutterResult?
   private var backupExporting = false
-  private var backupCopy: URL?
+  private var backupReading = false
+  private let backupIO = DispatchQueue(label: "bottleflip.backup")
+  // Accessed only on backupIO. The URL stays scoped until Dart closes the stream.
+  private var backupSource: (URL, FileHandle)?
 
   private func registerBackupChannel(_ messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(name: "bottleflip/backup", binaryMessenger: messenger)
@@ -71,18 +74,36 @@ import UniformTypeIdentifiers
       guard let self else { return }
       switch call.method {
       case "directory":
-        result(FileManager.default.temporaryDirectory.path)
+        do {
+          result(try Self.exportDirectory().path)
+        } catch {
+          result(Self.backupError())
+        }
       case "open", "export":
         self.presentBackupPicker(path: call.arguments as? String, exporting: call.method == "export", result: result)
-      case "releaseCopy":
-        if let copy = self.backupCopy, copy.path == call.arguments as? String {
-          self.backupCopy = nil
-          // Imports are the app-local copy produced by the picker.
-          if copy.standardizedFileURL.path.hasPrefix(NSHomeDirectory() + "/") {
-            try? FileManager.default.removeItem(at: copy)
+      case "read":
+        self.backupIO.async {
+          do {
+            guard let input = self.backupSource?.1 else { throw CocoaError(.fileReadUnknown) }
+            let data = try input.read(upToCount: 64 * 1024)
+            let chunk = data.flatMap { $0.isEmpty ? nil : FlutterStandardTypedData(bytes: $0) }
+            DispatchQueue.main.async { result(chunk) }
+          } catch {
+            DispatchQueue.main.async { result(Self.backupError()) }
           }
         }
-        result(nil)
+      case "close":
+        self.backupIO.async {
+          if let (url, input) = self.backupSource {
+            self.backupSource = nil
+            try? input.close()
+            url.stopAccessingSecurityScopedResource()
+          }
+          DispatchQueue.main.async {
+            self.backupReading = false
+            result(nil)
+          }
+        }
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -94,7 +115,7 @@ import UniformTypeIdentifiers
       .compactMap { $0 as? UIWindowScene }
       .flatMap(\.windows)
       .first(where: \.isKeyWindow)?.rootViewController
-    guard backupResult == nil, backupCopy == nil, var presenter = presentationRoot else {
+    guard backupResult == nil, !backupReading, var presenter = presentationRoot else {
       result(FlutterError(code: "backup_file", message: "Backup picker unavailable", details: nil))
       return
     }
@@ -105,9 +126,19 @@ import UniformTypeIdentifiers
         result(FlutterError(code: "backup_file", message: "Backup file missing", details: nil))
         return
       }
-      picker = UIDocumentPickerViewController(forExporting: [URL(fileURLWithPath: path)], asCopy: true)
+      let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+      let destination = file.deletingLastPathComponent()
+      guard let root = try? Self.exportDirectory().resolvingSymlinksInPath(),
+            destination.deletingLastPathComponent().path == root.path,
+            destination.lastPathComponent.hasPrefix("bottleflip-export-"),
+            (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+      else {
+        result(Self.backupError())
+        return
+      }
+      picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
     } else {
-      picker = UIDocumentPickerViewController(forOpeningContentTypes: [.json, .plainText], asCopy: true)
+      picker = UIDocumentPickerViewController(forOpeningContentTypes: [.json, .plainText], asCopy: false)
     }
     backupResult = result
     backupExporting = exporting
@@ -121,9 +152,37 @@ import UniformTypeIdentifiers
     if backupExporting {
       result?(!urls.isEmpty)
     } else if let file = urls.first {
-      backupCopy = file
-      let length = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize
-      result?(["path": file.path, "length": length.map { $0 as Any } ?? NSNull()])
+      backupReading = true
+      backupIO.async {
+        guard file.startAccessingSecurityScopedResource() else {
+          DispatchQueue.main.async {
+            self.backupReading = false
+            result?(Self.backupError())
+          }
+          return
+        }
+        var coordinatorError: NSError?
+        var opened: FileHandle?
+        var size: Int?
+        NSFileCoordinator(filePresenter: nil).coordinate(
+          readingItemAt: file, options: .withoutChanges, error: &coordinatorError
+        ) { url in
+          opened = try? FileHandle(forReadingFrom: url)
+          size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        }
+        guard coordinatorError == nil, let input = opened else {
+          try? opened?.close()
+          file.stopAccessingSecurityScopedResource()
+          DispatchQueue.main.async {
+            self.backupReading = false
+            result?(Self.backupError())
+          }
+          return
+        }
+        self.backupSource = (file, input)
+        let length = size.map { $0 as Any } ?? NSNull()
+        DispatchQueue.main.async { result?(["length": length]) }
+      }
     } else {
       result?(nil)
     }
@@ -133,6 +192,23 @@ import UniformTypeIdentifiers
     let result = backupResult
     backupResult = nil
     result?(nil)
+  }
+
+  private static func backupError() -> FlutterError {
+    FlutterError(code: "backup_file", message: "Could not access the selected backup file", details: nil)
+  }
+
+  private static func exportDirectory() throws -> URL {
+    var directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("bottleflip-exports", isDirectory: true)
+    try FileManager.default.createDirectory(
+      at: directory, withIntermediateDirectories: true,
+      attributes: [.protectionKey: FileProtectionType.complete]
+    )
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try directory.setResourceValues(values)
+    return directory
   }
 
   private static func readSnapshot(at url: URL) throws -> Data? {

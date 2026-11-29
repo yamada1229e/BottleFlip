@@ -8,23 +8,39 @@ const dart = process.argv[2];
 const chrome = process.argv[3] || "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const root = resolve(__dirname, "..");
 const optionalVideo = process.env.BOTTLEFLIP_TEST_VIDEO;
+const largeArchive = process.env.BOTTLEFLIP_TEST_LARGE === "1";
 const requestedSchema = Number(process.env.BOTTLEFLIP_TEST_IDB || 1);
-const legacySchema = [1, 3, 4].includes(requestedSchema) ? requestedSchema : 1;
+const legacySchema = [1, 3, 4, 5].includes(requestedSchema) ? requestedSchema : 1;
 const entry = String.raw`
 import 'dart:js_interop';
 import 'package:web/web.dart' as web;
 import '../../test/support/indexeddb_browser.dart';
 import '../../test/support/capture_browser.dart';
 import '../../test/support/vision_browser.dart';
+import '../../test/support/remediation_browser.dart';
+
+Future<void> phase(String label) async {
+  await web.window.fetch('/phase'.toJS, web.RequestInit(method: 'POST', body: label.toJS)).toDart;
+}
 
 Future<void> main() async {
   var result = 'PASS: IndexedDB migration, legacy writer rejection, undo, camera quality, local recording and the shipped model on photos';
   try {
     final legacy = int.parse(Uri.base.queryParameters['db'] ?? '1');
+    await phase('migration');
     await verifyIndexedDbUpgrade(legacy);
+    await phase('camera and recording');
     final videoFormat = await verifyBrowserCapture();
+    await phase('inference');
     final recognized = await verifyBrowserVision();
     result = '$result (schema $legacy, $recognized/2 photos, $videoFormat)';
+    await phase('restore after a quota error');
+    final large = Uri.base.queryParameters['large'] == '1';
+    await verifySegmentedRestore(large: large);
+    await phase('damaged recordings and receipts');
+    await verifyMediaRepair();
+    await verifyBackupExport();
+    result = result + '\nPASS: segmented restore/undo after a quota error, broken metadata isolation, video credits, file picker outcomes (large: $large)';
     if (Uri.base.queryParameters['video'] == '1') {
       result = result + '\n' + await reviewPublicFlipVideo();
     }
@@ -61,7 +77,7 @@ async function run() {
 }
 
 async function runInChrome(scratch, env, bundle) {
-  let complete;
+  let complete, phase = 'startup';
   const result = new Promise(resolve => { complete = resolve; });
   const assets = new Map([
     ['/bottle-detector.js', ['web/bottle-detector.js', 'text/javascript']],
@@ -98,7 +114,19 @@ async function runInChrome(scratch, env, bundle) {
     } else if (request.url === "/fixture.js" && request.method === "GET") {
       response.setHeader("Content-Type", "text/javascript");
       response.end(`
-        let denied = false, blockVideo = false, blockParts = false, held;
+        let denied = false, blockVideo = false, blockParts = false, held, segments = -1;
+        window.snapshotFailureAfter = successfulChunks => { segments = successfulChunks; };
+        window.configureTestBackupPicker = scenario => {
+          window.writtenTestBackupBytes = 0;
+          window.showSaveFilePicker = scenario === 'download' ? undefined : async () => {
+            if (scenario === 'cancel') throw new DOMException('Test cancelled', 'AbortError');
+            return {createWritable: async () => ({
+              write: async chunk => { window.writtenTestBackupBytes += chunk.byteLength; },
+              close: async () => {},
+              abort: async () => {},
+            })};
+          };
+        };
         window.holdTestCamera = () => { held = {}; };
         window.testCameraWaiting = () => Boolean(held?.release);
         window.releaseTestCamera = () => held?.release?.();
@@ -138,6 +166,9 @@ async function runInChrome(scratch, env, bundle) {
         };
         const add = IDBObjectStore.prototype.add;
         IDBObjectStore.prototype.add = function(...args) {
+          if (this.name === 'snapshotSegments' && segments >= 0 && segments-- === 0) {
+            throw new DOMException('Injected snapshot storage failure', 'QuotaExceededError');
+          }
           if ((blockVideo && this.name === 'recordings') ||
               (blockParts && this.name === 'recordingParts')) {
             throw new DOMException('Injected camera storage failure', 'QuotaExceededError');
@@ -148,6 +179,10 @@ async function runInChrome(scratch, env, bundle) {
     } else if (request.url === "/test.js" && request.method === "GET") {
       response.setHeader("Content-Type", "text/javascript");
       response.end(bundle);
+    } else if (request.url === "/phase" && request.method === "POST") {
+      request.setEncoding("utf8");
+      request.once("data", label => { phase = label.slice(0, 80); });
+      request.on("end", () => response.end("OK"));
     } else if (request.url === "/done" && request.method === "POST") {
       let message = "";
       request.setEncoding("utf8");
@@ -169,12 +204,12 @@ async function runInChrome(scratch, env, bundle) {
     "--disable-component-update", "--disable-sync", "--no-default-browser-check",
     "--disable-extensions", "--no-proxy-server", "--remote-debugging-port=0",
     "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
-    "--user-data-dir=" + join(scratch, "browser"), "http://127.0.0.1:" + server.address().port + "/?db=" + legacySchema + (optionalVideo ? "&video=1" : ""),
+    "--user-data-dir=" + join(scratch, "browser"), "http://127.0.0.1:" + server.address().port + "/?db=" + legacySchema + (optionalVideo ? "&video=1" : "") + (largeArchive ? "&large=1" : ""),
   ], { env, stdio: "ignore", windowsHide: true });
   const exited = new Promise(resolve => browser.on("close", resolve));
   browser.on("error", error => complete("FAIL: " + error.message));
   browser.on("exit", code => complete("FAIL: Chrome exited early, code " + code));
-  const timer = setTimeout(() => complete("FAIL: IndexedDB test timed out"), optionalVideo ? 60000 : 30000);
+  const timer = setTimeout(() => complete("FAIL: IndexedDB test timed out during " + phase), optionalVideo || largeArchive ? 120000 : 60000);
   try {
     const message = await result;
     if (!message.startsWith("PASS:")) throw Error(message);

@@ -138,7 +138,10 @@ class _HomePageState extends State<HomePage> {
                 ? context.t('対戦履歴はありません', 'No matches yet')
                 : winner == null
                 ? context.dateTime(match.started)
-                : context.t('${winner.name} の勝利', '${winner.name} wins'),
+                : context.t(
+                    '${context.competitorName(winner)} の勝利',
+                    '${context.competitorName(winner)} wins',
+                  ),
             Icons.emoji_events_outlined,
             () => openTraining(context, controller, versus: true),
           );

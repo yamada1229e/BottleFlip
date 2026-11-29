@@ -195,7 +195,7 @@ class _SessionEditorState extends State<_SessionEditor> {
                         backgroundColor: competitorColor(member.color),
                         radius: 10,
                       ),
-                      title: Text(member.name),
+                      title: Text(context.competitorName(member)),
                       subtitle: member.playerId == null
                           ? Text(context.t('ゲスト', 'Guest'))
                           : null,
@@ -417,7 +417,7 @@ class MatchScores extends StatelessWidget {
             foregroundColor: Colors.black,
             child: Text(row.rank?.toString() ?? '–'),
           ),
-          title: Text(row.member.name),
+          title: Text(context.competitorName(row.member)),
           subtitle: Text(
             row.rank == null
                 ? context.t('途中離脱', 'Withdrew')

@@ -166,24 +166,30 @@ Future<String> verifyBrowserCapture() async {
     check(video.durationMs > 1000 && video.size > 0, 'Invalid file metadata');
     step = 'loading recordings';
     check(
-      (await library.list()).single.sessionId == 'test-session',
+      (await library.inspect()).entries.single.sessionId == 'test-session',
       'Session link not preserved',
     );
     final media = await library.play(video.id);
     check(media.url.startsWith('blob:'), 'Playback escaped local storage');
     final format = await _inspectMovie(media, video);
     await library.favorite(video.id, true);
-    check((await library.list()).single.favorite, 'Favorite not persisted');
+    check(
+      (await library.inspect()).entries.single.favorite,
+      'Favorite not persisted',
+    );
     step = 'exporting a separate clip';
     final clip = await library.cut(video.id, 'fixture-clip', 230, 1000);
     check(
       clip.size > 0 && clip.sourceVideoId == video.id,
       'Clip was not generated',
     );
-    check((await library.list()).length == 2, 'Clip overwrote the source');
+    check(
+      (await library.inspect()).entries.length == 2,
+      'Clip overwrote the source',
+    );
     await library.delete(clip.id);
     await library.delete(video.id);
-    check((await library.list()).isEmpty, 'Video deletion failed');
+    check((await library.inspect()).entries.isEmpty, 'Video deletion failed');
     step = 'recording burned overlays';
     check(camera.supportsOverlay, 'Chrome did not offer recording overlays');
     _blockPartStorage(true);

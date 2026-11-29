@@ -3,13 +3,31 @@ part of 'models.dart';
 /// Uses the original JSON schema. Long arrays are written and parsed a row
 /// at a time, including the series within each record.
 abstract final class BackupStream {
-  static Stream<List<int>> write(FlipData data) async* {
-    final buffer = BytesBuilder();
-    for (final piece in _writeData(data)) {
-      buffer.add(utf8.encode(piece));
-      if (buffer.length >= 64 * 1024) yield buffer.takeBytes();
+  static Stream<List<int>> write(FlipData data) =>
+      Stream.fromIterable(chunks(data));
+
+  static Iterable<Uint8List> chunks(FlipData data) =>
+      encodeChunks(_writeData(data));
+
+  static Iterable<Uint8List> encodeChunks(Iterable<String> pieces) sync* {
+    const chunkSize = 64 * 1024;
+    var chunk = Uint8List(chunkSize);
+    var used = 0;
+    for (final piece in pieces) {
+      final bytes = utf8.encode(piece);
+      for (var start = 0; start < bytes.length;) {
+        final count = math.min(chunkSize - used, bytes.length - start);
+        chunk.setRange(used, used + count, bytes, start);
+        used += count;
+        start += count;
+        if (used == chunkSize) {
+          yield chunk;
+          chunk = Uint8List(chunkSize);
+          used = 0;
+        }
+      }
     }
-    if (buffer.isNotEmpty) yield buffer.takeBytes();
+    if (used != 0) yield Uint8List.sublistView(chunk, 0, used);
   }
 
   static Iterable<String> _writeData(FlipData data) => _object(
@@ -85,8 +103,16 @@ abstract final class BackupStream {
     yield ']';
   }
 
-  static Future<FlipData> read(Stream<List<int>> bytes) async {
+  static Future<FlipData> read(
+    Stream<List<int>> bytes, {
+    bool stored = false,
+  }) async {
     final input = _BackupJsonInput(utf8.decoder.bind(bytes));
+    // IDs and names repeated for every attempt can share one string.
+    final textPool = <String, String>{};
+    String shareText(String value) =>
+        textPool[value] ??
+        (textPool.length < 4096 ? textPool[value] = value : value);
     try {
       final players = <String, Player>{};
       final bottles = <String, BottleProfile>{};
@@ -115,13 +141,18 @@ abstract final class BackupStream {
             }
           case 'preferences':
             final json = await input.value() as Json;
-            _checkCount((json['notices'] as List).length, Notice.values.length);
+            if (!stored) {
+              _checkCount(
+                (json['notices'] as List).length,
+                Notice.values.length,
+              );
+            }
             preferences = Preferences.fromJson(json);
           case 'players':
             hasPlayers = true;
             await input.array(() async {
               final player = Player.fromJson(await input.value() as Json);
-              _checkIdLength(player.id);
+              if (!stored) _checkIdLength(player.id);
               players.putIfAbsent(player.id, () => player);
             });
           case 'bottles':
@@ -141,12 +172,14 @@ abstract final class BackupStream {
           case 'records':
             hasRecords = true;
             await input.array(
-              () async => records.add(await _readRecord(input)),
+              () async =>
+                  records.add(await _readRecord(input, shareText, stored)),
             );
           case 'pending':
             hasPending = true;
             await input.array(
-              () async => pending.add(await _readRecord(input)),
+              () async =>
+                  pending.add(await _readRecord(input, shareText, stored)),
             );
           case _ when ActivityJournal.sections.contains(key):
             final rows = <Json>[];
@@ -186,7 +219,12 @@ abstract final class BackupStream {
         bottles: bottles.values,
         records: normalize(records),
         pending: normalize(pending),
-        sessions: _uniqueSessions(sessions),
+        sessions: _uniqueSessions(
+          sessions.map(
+            (session) =>
+                session.withoutPlayers((id) => !players.containsKey(id)),
+          ),
+        ),
         journal: ActivityJournal.fromJson(journal),
         preferences: preferences!,
       );
@@ -199,7 +237,11 @@ abstract final class BackupStream {
     }
   }
 
-  static Future<FlipRecord> _readRecord(_BackupJsonInput input) async {
+  static Future<FlipRecord> _readRecord(
+    _BackupJsonInput input,
+    String Function(String) shareText,
+    bool stored,
+  ) async {
     final fields = <String, dynamic>{};
     final corrections = <Correction>[];
     SensorTrace? trace;
@@ -227,19 +269,23 @@ abstract final class BackupStream {
           hasCorrections = true;
           await input.array(() async {
             final json = await input.value() as Json;
-            _checkDate(json['at'] as String);
+            if (!stored) _checkDate(json['at'] as String);
             corrections.add(Correction.fromJson(json));
           });
-        case 'id':
-        case 'at':
         case 'sessionId':
         case 'playerId':
-        case 'mode':
-        case 'original':
         case 'engineVersion':
-        case 'evidence':
         case 'bottleId':
         case 'bottleName':
+          final value = await input.value();
+          fields[key] = value is String && value.length <= 256
+              ? shareText(value)
+              : value;
+        case 'id':
+        case 'at':
+        case 'mode':
+        case 'original':
+        case 'evidence':
         case 'waterMl':
         case 'competitor':
         case 'turnMs':
@@ -249,13 +295,13 @@ abstract final class BackupStream {
       }
     });
     if (!hasCorrections) throw const FormatException('Missing corrections');
-    _checkDate(fields['at'] as String);
+    if (!stored) _checkDate(fields['at'] as String);
     final record = FlipRecord.fromJson(
       fields,
       decodedCorrections: corrections,
       decodedTrace: trace,
     );
-    record._validateImported(enforceFrameLimit: false);
+    if (!stored) record._validateImported(enforceFrameLimit: false);
     return record;
   }
 }

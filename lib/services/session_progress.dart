@@ -4,13 +4,30 @@ import '../domain/models.dart';
 /// Local session clock. While suspended, neither practice nor match time runs.
 class SessionProgress {
   SessionProgress(this.plan, this.competitors)
-    : _scores = [for (final _ in competitors) FlipStats()];
+    : _scores = [for (final _ in competitors) FlipStats()],
+      stats = FlipStats();
 
   final SessionPlan plan;
   final List<Competitor> competitors;
+  SessionProgress._(SessionProgress source)
+    : plan = source.plan,
+      competitors = source.competitors,
+      _scores = source._scores.map((score) => score.copy()).toList(),
+      stats = source.stats.copy(),
+      _runningSince = source._runningSince,
+      _bankMs = source._bankMs,
+      _turnAt = source._turnAt,
+      _turn = source._turn,
+      _armedAt = source._armedAt,
+      completed = source.completed {
+    forfeits.addAll(source.forfeits);
+  }
+
+  SessionProgress copy() => SessionProgress._(this);
+
   final List<FlipStats> _scores;
   final Set<String> forfeits = {};
-  final stats = FlipStats();
+  final FlipStats stats;
   int? _runningSince;
   int _bankMs = 0, _turnAt = 0, _turn = 0, _armedAt = 0;
   bool completed = false;
