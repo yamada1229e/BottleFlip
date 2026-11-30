@@ -69,13 +69,14 @@ function connect(socket) {
   return {send, evaluate, outbound};
 }
 
-async function clickLabel(devtools, label) {
+async function clickLabel(devtools, label, {enabled = false} = {}) {
   const find = async () => {
     const tree = await devtools.send("Accessibility.getFullAXTree");
     const matching = tree.nodes.filter(node => !node.ignored && node.backendDOMNodeId &&
-      String(node.name?.value || "").includes(label));
+      String(node.name?.value || "").includes(label) &&
+      (!enabled || !node.properties?.some(item => item.name === "disabled" && item.value.value)));
     return matching.find(node => ["button", "link"].includes(node.role?.value)) ||
-      matching.find(node => node.role?.value !== "StaticText");
+      (!enabled ? matching.find(node => node.role?.value !== "StaticText") : undefined);
   };
   let node = await find();
   for (const deltaY of [625, 625, 650, 850, -1200, -1200, -1200]) {
@@ -92,6 +93,23 @@ async function clickLabel(devtools, label) {
     functionDeclaration: "function () { this.click(); }",
   });
 }
+
+// MediaRecorder is inactive before its final chunks and journal work finish.
+const savedVideos = String.raw`new Promise((resolve, reject) => {
+  const open = indexedDB.open("bottleflip");
+  open.onerror = () => reject(open.error);
+  open.onsuccess = () => {
+    const db = open.result;
+    try {
+      const tx = db.transaction("recordings");
+      const count = tx.objectStore("recordings").count();
+      tx.oncomplete = () => resolve(count.result);
+      tx.onabort = () => reject(tx.error);
+    } finally {
+      db.close();
+    }
+  };
+})`;
 
 async function run() {
   assert.ok(build.startsWith(project + sep), "Use a build directory inside the project");
@@ -275,9 +293,14 @@ async function run() {
     assert.equal(await recording(), true, "PWA interrupted recording");
     assert.equal(await evaluate(`navigator.serviceWorker.getRegistration().then(reg =>
       new URL(reg.waiting.scriptURL).searchParams.get("version"))`), updatedVersion);
+    const beforeSavingVideo = await evaluate(savedVideos);
+    stage = "save recording";
     await clickLabel(devtools, "録画を停止して保存");
     await waitUntil(async () => !(await recording()), "Recording did not stop");
-    await clickLabel(devtools, "計測を終了");
+    await waitUntil(async () => (await evaluate(savedVideos)) === beforeSavingVideo + 1,
+      "Recording did not commit");
+    stage = "finish session";
+    await clickLabel(devtools, "計測を終了", {enabled: true});
     await waitUntil(async () => (await readSession())?.reason === "stopped", "Could not end the session");
     const inferenceReleased = () => evaluate(`inferenceWorkers.started === inferenceWorkers.released &&
       !document.querySelector('iframe[src*="bottle-inference-frame.html"]')`);

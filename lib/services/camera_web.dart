@@ -530,9 +530,9 @@ class _BrowserCamera implements CameraPort, RegionCamera {
         thumbnail: _thumbnail,
         hasAudio: draft.metadata.hasAudio,
       );
-      await draft.save(entry);
+      final saved = await draft.save(entry);
       _clearRecording();
-      return entry;
+      return saved;
     } finally {
       _savingRecording = false;
     }

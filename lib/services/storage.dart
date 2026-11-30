@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../domain/models.dart';
+import 'capture_ports.dart' show VideoChange;
 import 'platform.dart' as platform;
 import 'snapshot.dart';
 
@@ -15,6 +16,20 @@ abstract interface class FlipStore {
     SnapshotWrite kind = SnapshotWrite.save,
     String? redactPlayerId,
   });
+}
+
+// The Web store can acknowledge media receipts in the same transaction as the
+// snapshot they describe. Native platforms currently have no video library.
+abstract interface class VideoCreditStore {
+  Future<void> saveVideoCredits(
+    FlipData data,
+    List<VideoChange> changes, {
+    required bool changed,
+  });
+}
+
+class VideoChangesConflict implements Exception {
+  const VideoChangesConflict();
 }
 
 class SnapshotConflict implements Exception {

@@ -12,10 +12,13 @@ import 'backup_input.dart';
 import 'snapshot.dart';
 import 'storage.dart';
 
+import 'capture_ports.dart' show VideoChange;
+import 'video_change_web.dart';
+
 part 'storage_web.dart';
 
 const _store = 'snapshots';
-const _databaseVersion = 6;
+const _databaseVersion = 7;
 const _snapshotKey = 'data';
 const _storedMarker = 'bottleflip-had-snapshot';
 const _timeout = Duration(seconds: 15);
@@ -64,11 +67,24 @@ Future<web.IDBDatabase> _openDatabase() {
       if (!recordings.indexNames.contains('metadata')) {
         recordings.createIndex('metadata', 'info'.toJS);
       }
+      if (!recordings.indexNames.contains('partsOwner')) {
+        recordings.createIndex('partsOwner', 'partsId'.toJS);
+      }
+      final owners = database.objectStoreNames.contains('recordingOwners')
+          ? request.transaction!.objectStore('recordingOwners')
+          : database.createObjectStore('recordingOwners');
+      if (!owners.indexNames.contains('recording')) {
+        owners.createIndex(
+          'recording',
+          'recording'.toJS,
+          web.IDBIndexParameters(unique: true),
+        );
+      }
       for (final name in [
         'recordingParts',
         'recordingDrafts',
         _segments,
-        'videoChanges',
+        videoChangesStore,
       ]) {
         if (!database.objectStoreNames.contains(name)) {
           database.createObjectStore(name);

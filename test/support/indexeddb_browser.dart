@@ -32,13 +32,26 @@ Future<web.IDBDatabase> openLegacy([String? snapshot, int version = 1]) {
         mime: 'video/webm',
         size: 3,
       );
-      store.put(
-        {
-          'info': jsonEncode(entry.toJson()),
-          'blob': web.Blob(<JSAny>['abc'.toJS].toJS),
-        }.jsify(),
-        entry.id.toJS,
-      );
+      final blob = web.Blob(<JSAny>['abc'.toJS].toJS);
+      if (version == 6) {
+        const parts = 'interrupted-old-schema';
+        db
+            .createObjectStore('recordingParts')
+            .put(blob, [parts.toJS, 0.toJS].toJS);
+        store.put(
+          {
+            'info': jsonEncode(entry.toJson()),
+            'partsId': parts,
+            'partCount': 1,
+          }.jsify(),
+          entry.id.toJS,
+        );
+      } else {
+        store.put(
+          {'info': jsonEncode(entry.toJson()), 'blob': blob}.jsify(),
+          entry.id.toJS,
+        );
+      }
     }
   }).toJS;
   request.onsuccess = ((web.Event _) {
@@ -122,10 +135,18 @@ Future<void> verifyIndexedDbUpgrade([int previousVersion = 1]) async {
         media.url.startsWith('blob:'),
         'Existing recording did not survive upgrade',
       );
-      media.release();
-      await library.delete(entry.id);
+      try {
+        final response = await web.window.fetch(media.url.toJS).toDart;
+        check(
+          (await response.text().toDart).toDart == 'abc',
+          'Old recording payload changed after upgrade',
+        );
+      } finally {
+        media.release();
+      }
+      await library.delete(entry.id, expectedRevision: entry.storageRevision);
     }
-    for (final legacyVersion in [1, 2, 3, 4, 5]) {
+    for (final legacyVersion in [1, 2, 3, 4, 5, 6]) {
       try {
         final reopened = await openLegacy(null, legacyVersion);
         reopened.close();

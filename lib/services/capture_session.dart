@@ -1,9 +1,21 @@
 part of 'controller.dart';
 
+/// A different archive state no longer permits the staged capture write.
+class CaptureSessionConflict implements Exception {
+  const CaptureSessionConflict();
+}
+
 class _CaptureWrite {
-  const _CaptureWrite(this.base, this.apply, this.commit, this.announce);
+  const _CaptureWrite(
+    this.base,
+    this.session,
+    this.apply,
+    this.commit,
+    this.announce,
+  );
 
   final FlipData base;
+  final SessionLog session;
   final FlipData Function(FlipData) apply;
   final void Function() commit;
   final bool announce;
@@ -324,7 +336,7 @@ extension CaptureSessions on FlipController {
         .where((item) => item.id == log.id)
         .firstOrNull;
     if (current == null || !current.started.isAtSameMomentAs(log.started)) {
-      throw const CaptureException(CaptureIssue.storage);
+      throw const CaptureSessionConflict();
     }
     return current;
   }
@@ -337,7 +349,7 @@ extension CaptureSessions on FlipController {
           current.end == log.end) {
         return data;
       }
-      throw const CaptureException(CaptureIssue.storage);
+      throw const CaptureSessionConflict();
     }
     // The committed row may have been updated in another tab, such as when
     // removing a player's identity. Only replace the fields capture owns.
@@ -364,31 +376,111 @@ extension CaptureSessions on FlipController {
     if (_pendingCapture != null) {
       throw StateError('Capture write already pending');
     }
-    _pendingCapture = _CaptureWrite(data, apply, commit, announce);
+    _captureRecovery = null;
+    _pendingCapture = _CaptureWrite(
+      data,
+      _sessionLog!,
+      apply,
+      commit,
+      announce,
+    );
     final work = retryCaptureSave();
     _changed();
     return work;
   }
 
-  Future<BackupSaveResult> exportUnsavedCapture() {
+  Future<BackupSaveResult> exportUnsavedCapture() async {
     final pending = _pendingCapture;
-    if (pending == null) throw const CaptureException(CaptureIssue.storage);
-    var recovery = pending.apply(pending.base);
-    final existingIds = players.map((player) => player.id).toSet();
-    for (final player in recovery.players) {
-      if (!existingIds.contains(player.id)) {
-        recovery = recovery.withoutPlayer(player.id);
+    final active = session;
+    if (pending == null || active == null) {
+      throw const CaptureException(CaptureIssue.storage);
+    }
+    final conflicted = _captureSaveConflict;
+    var base = pending.base;
+    if (conflicted) {
+      // Preserve just the affected session and its attempts in a standalone
+      // archive. The restored archive stays authoritative.
+      final log = pending.session;
+      final matchingBase = base.sessions.any(
+        (item) =>
+            item.id == log.id &&
+            item.started.isAtSameMomentAs(log.started) &&
+            item.ended == null,
+      );
+      base = FlipData(
+        bottles: base.bottles.where((bottle) => bottle.id == active.bottle?.id),
+        sessions: [log],
+        records: matchingBase
+            ? base.records.where((row) => row.sessionId == log.id)
+            : const [],
+        pending: matchingBase
+            ? base.pending.where((row) => row.sessionId == log.id)
+            : const [],
+        players: base.players,
+      );
+    }
+    var recovery = pending.apply(base);
+    final existing = {for (final player in players) player.id: player};
+    if (conflicted) {
+      final related = {
+        for (final row in recovery.records) ?row.playerId,
+        for (final row in recovery.pending) ?row.playerId,
+        for (final log in recovery.sessions) ...{
+          ?log.playerId,
+          for (final player in log.competitors) ?player.playerId,
+        },
+      };
+      for (final id in related.where((id) => !existing.containsKey(id))) {
+        recovery = recovery.withoutPlayer(id);
+      }
+      recovery = recovery.copyWith(
+        players: related.map((id) => existing[id]).nonNulls,
+      );
+    } else {
+      for (final player in recovery.players) {
+        if (!existing.containsKey(player.id)) {
+          recovery = recovery.withoutPlayer(player.id);
+        }
       }
     }
-    return writeBackup(
+    final result = await writeBackup(
       recovery,
       'bottleflip-backup-unsaved-${now.millisecondsSinceEpoch}.json',
     );
+    if (conflicted &&
+        identical(_pendingCapture, pending) &&
+        (result == BackupSaveResult.saved ||
+            result == BackupSaveResult.downloadStarted &&
+                _captureRecovery == null)) {
+      _captureRecovery = result;
+      _changed();
+    }
+    return result;
+  }
+
+  /// Release a conflicted session only after its recovery file is saved.
+  void closeConflictedCapture({bool downloadedFileVerified = false}) {
+    if (!_captureSaveConflict ||
+        _captureWrite != null ||
+        _finishing != null ||
+        !(_captureRecovery == BackupSaveResult.saved ||
+            _captureRecovery == BackupSaveResult.downloadStarted &&
+                downloadedFileVerified)) {
+      throw const CaptureException(CaptureIssue.storage);
+    }
+    _pendingCapture = null;
+    _captureRecovery = null;
+    _captureSaveFailed = _captureSaveConflict = false;
+    _clearSession();
+    _changed();
   }
 
   Future<void> retryCaptureSave() {
     final pending = _pendingCapture;
     if (pending == null) return Future.value();
+    if (_captureSaveConflict) {
+      return Future.error(const CaptureSessionConflict());
+    }
     return _captureWrite ??= _commitCapture(pending).whenComplete(() {
       _captureWrite = null;
       _changed();
@@ -404,9 +496,13 @@ extension CaptureSessions on FlipController {
         // deleted or replaced session and skips a previously committed row.
         await _write(pending.apply, announce: pending.announce);
       }
-    } catch (_) {
+    } catch (error) {
       _sessionTime?.stop();
       _captureSaveFailed = true;
+      if (error is CaptureSessionConflict) {
+        _captureSaveConflict = true;
+        releaseCameraInference();
+      }
       rethrow;
     }
     final wasStopped = _captureSaveFailed;
@@ -672,7 +768,7 @@ extension CaptureSessions on FlipController {
               .toSet();
           if (alreadyStored.length == ids.length) return data;
           if (stored.ended != null) {
-            throw const CaptureException(CaptureIssue.storage);
+            throw const CaptureSessionConflict();
           }
           return data.copyWith(
             records: [

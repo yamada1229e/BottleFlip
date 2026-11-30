@@ -92,7 +92,7 @@ class _Segment {
   }
 }
 
-class _SegmentedFlipStore implements FlipStore {
+class _SegmentedFlipStore implements FlipStore, VideoCreditStore {
   Object? _revision;
   bool _known = false, _usable = false, _stored = false;
   _Segment? _active, _previous;
@@ -166,6 +166,21 @@ class _SegmentedFlipStore implements FlipStore {
     FlipData data, {
     SnapshotWrite kind = SnapshotWrite.save,
     String? redactPlayerId,
+  }) => _save(data, kind: kind, redactPlayerId: redactPlayerId);
+
+  @override
+  Future<void> saveVideoCredits(
+    FlipData data,
+    List<VideoChange> changes, {
+    required bool changed,
+  }) => _save(data, changes: changes, writeSnapshot: changed);
+
+  Future<void> _save(
+    FlipData data, {
+    SnapshotWrite kind = SnapshotWrite.save,
+    String? redactPlayerId,
+    List<VideoChange> changes = const [],
+    bool writeSnapshot = true,
   }) async {
     if (!_known) {
       try {
@@ -199,12 +214,13 @@ class _SegmentedFlipStore implements FlipStore {
       );
       keep = null;
     }
+    var snapshotConflict = false, receiptConflict = false;
     final saved = await runLocalTransaction<(_Segment, _Segment?, String)?>(
-      [_store, _segments],
+      [_store, _segments, if (changes.isNotEmpty) videoChangesStore],
       true,
       (tx, complete) {
-        _readRevision(tx, (actual) {
-          if (actual != expected) {
+        void write() {
+          if (!writeSnapshot) {
             complete(null);
             return;
           }
@@ -235,11 +251,31 @@ class _SegmentedFlipStore implements FlipStore {
           } else {
             writeActive(keep);
           }
+        }
+
+        _readRevision(tx, (actual) {
+          if (actual != expected) {
+            snapshotConflict = true;
+            complete(null);
+          } else if (changes.isEmpty) {
+            write();
+          } else {
+            _acknowledgeChanges(tx, changes, (matches) {
+              if (!matches) {
+                receiptConflict = true;
+                complete(null);
+              } else {
+                write();
+              }
+            });
+          }
         });
       },
       timeout: const Duration(minutes: 3),
     );
-    if (saved == null) throw SnapshotConflict(await load());
+    if (snapshotConflict) throw SnapshotConflict(await load());
+    if (receiptConflict) throw const VideoChangesConflict();
+    if (saved == null) return;
     final (active, previous, revision) = saved;
     _active = active;
     _previous = previous;
@@ -248,6 +284,43 @@ class _SegmentedFlipStore implements FlipStore {
     _known = _usable = _stored = true;
     _markSnapshot();
   }
+}
+
+// Read all expected receipts before deleting any of them. The same IDB
+// transaction owns both stores, including the no-op snapshot case.
+void _acknowledgeChanges(
+  web.IDBTransaction tx,
+  List<VideoChange> changes,
+  void Function(bool) complete,
+) {
+  final store = tx.objectStore(videoChangesStore);
+  final expected = changes.iterator;
+  void next() {
+    if (!expected.moveNext()) {
+      for (final change in changes) {
+        store.delete(change.id.toJS);
+      }
+      complete(true);
+      return;
+    }
+    final change = expected.current;
+    final key = change.id.toJS;
+    final read = store.get(key);
+    read.onsuccess = ((web.Event _) {
+      try {
+        final latest = decodeVideoChange(key, read.result);
+        if (latest == null || !change.sameReceipt(latest)) {
+          complete(false);
+        } else {
+          next();
+        }
+      } catch (_) {
+        tx.abort();
+      }
+    }).toJS;
+  }
+
+  next();
 }
 
 Iterable<Uint8List> _legacyChunks(String json) => BackupStream.encodeChunks(

@@ -107,9 +107,10 @@ class _NativeVideos implements VideoLibrary {
   @override
   Future<void> downloadRecovery(VideoProblem problem) async => throw _error;
   @override
-  Future<List<VideoChange>> pendingChanges() async => [];
+  Future<void> deleteDamaged(VideoProblem problem) async => throw _error;
   @override
-  Future<void> markChangesApplied(List<VideoChange> changes) async {}
+  Future<({List<VideoChange> changes, int damaged})> pendingChanges() async =>
+      (changes: const <VideoChange>[], damaged: 0);
   @override
   Future<MediaLink> play(String id) async => throw _error;
   @override
@@ -126,5 +127,6 @@ class _NativeVideos implements VideoLibrary {
   @override
   Future<void> favorite(String id, bool value) async => throw _error;
   @override
-  Future<void> delete(String id) async => throw _error;
+  Future<void> delete(String id, {String? expectedRevision}) async =>
+      throw _error;
 }

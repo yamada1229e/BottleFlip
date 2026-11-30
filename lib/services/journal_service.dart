@@ -117,16 +117,29 @@ extension PracticeJournal on FlipController {
     if (_disposed || !videos.supported) return Future.value();
     final work = (_videoReconciliation ?? Future<void>.value()).then((_) async {
       if (_disposed) return;
-      try {
-        var applied = <VideoChange>[];
-        await _write((data) async {
-          applied = await videos.pendingChanges();
-          return applyVideoCredits(data, applied);
-        }, announce: true);
-        if (applied.isNotEmpty) await videos.markChangesApplied(applied);
-      } catch (_) {
-        // The media operation already committed its receipt. A future
-        // reconciliation can finish it by the same ID after storage recovers.
+      for (var attempt = 0; attempt < 2 && !_disposed; attempt++) {
+        try {
+          final pending = await videos.pendingChanges();
+          if (_disposed) return;
+          if (_videoCreditProblems != pending.damaged) {
+            _videoCreditProblems = pending.damaged;
+            _changed();
+          }
+          if (pending.changes.isEmpty) return;
+          await _write(
+            (data) => applyVideoCredits(data, pending.changes),
+            announce: true,
+            videoChanges: pending.changes,
+          );
+          return;
+        } on SnapshotConflict {
+          // _write refreshed the snapshot. Read the current receipts again.
+        } on VideoChangesConflict {
+          // Another tab replaced or consumed a receipt before this commit.
+        } catch (_) {
+          // Storage failures leave the receipts available for a later retry.
+          return;
+        }
       }
     });
     _videoReconciliation = work;
@@ -135,8 +148,8 @@ extension PracticeJournal on FlipController {
     });
   }
 
-  Future<void> deleteVideo(String id) async {
-    await videos.delete(id);
+  Future<void> deleteVideo(String id, {String? expectedRevision}) async {
+    await videos.delete(id, expectedRevision: expectedRevision);
     await reconcileVideoCredits();
   }
 }

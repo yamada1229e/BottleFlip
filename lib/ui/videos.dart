@@ -112,35 +112,8 @@ class _VideosPageState extends State<VideosPage> {
           slivers: [
             SliverList.builder(
               itemCount: problems.length,
-              itemBuilder: (context, index) {
-                final problem = problems[index];
-                return ListTile(
-                  leading: const Icon(Icons.warning_amber_rounded),
-                  title: Text(
-                    context.t(
-                      '動画 ${index + 1} の情報を読み込めません',
-                      'Video ${index + 1} metadata is unreadable',
-                    ),
-                  ),
-                  subtitle: Text(
-                    problem.id ?? context.t('識別子不明', 'Unknown ID'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  trailing: problem.id == null
-                      ? null
-                      : TextButton(
-                          onPressed: _busy
-                              ? null
-                              : () => _run(
-                                  () => library.downloadRecovery(problem),
-                                ),
-                          child: Text(
-                            context.t('元データを保存', 'Save recovered bytes'),
-                          ),
-                        ),
-                );
-              },
+              itemBuilder: (context, index) =>
+                  _problemEntry(context, problems[index], index),
             ),
             SliverList.builder(
               itemCount: videos.length,
@@ -195,6 +168,19 @@ class _VideosPageState extends State<VideosPage> {
               const LinearProgressIndicator()
             else if (videos.isEmpty && problems.isEmpty)
               Text(context.t('動画がありません', 'No matching videos')),
+            ListenableBuilder(
+              listenable: widget.controller,
+              builder: (context, _) {
+                final count = widget.controller.videoCreditProblems;
+                if (count == 0) return const SizedBox.shrink();
+                return Text(
+                  context.t(
+                    '??????? $count ???????????????????????????',
+                    '$count video history updates could not be read. Other videos remain available.',
+                  ),
+                );
+              },
+            ),
             if (problems.isNotEmpty)
               Text(
                 context.t(
@@ -207,6 +193,70 @@ class _VideosPageState extends State<VideosPage> {
       },
     ),
   );
+
+  Widget _problemEntry(BuildContext context, VideoProblem problem, int index) {
+    return Surface(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.warning_amber_rounded),
+            title: Text(
+              context.t(
+                '?? ${index + 1} ???????????',
+                'Video ${index + 1} metadata is unreadable',
+              ),
+            ),
+            subtitle: Text(
+              problem.id ?? context.t('?????', 'Unknown ID'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          if (problem.storageReference != null)
+            Wrap(
+              spacing: 6,
+              children: [
+                TextButton.icon(
+                  onPressed: _busy
+                      ? null
+                      : () => _run(
+                          () => library.downloadRecovery(problem),
+                          refresh: true,
+                        ),
+                  icon: const Icon(Icons.download_outlined),
+                  label: Text(context.t('???????', 'Save recovered bytes')),
+                ),
+                TextButton.icon(
+                  onPressed: _busy
+                      ? null
+                      : () => _confirmDamagedDeletion(problem),
+                  icon: const Icon(Icons.delete_outline),
+                  label: Text(context.t('???????', 'Delete this item')),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _confirmDamagedDeletion(VideoProblem problem) async {
+    final accepted = await confirm(
+      context,
+      context.t('???????????', 'Delete unreadable video'),
+      context.t(
+        '????????????????????????????????????',
+        'Delete this item only. Save its original bytes first if you need them.',
+      ),
+    );
+    if (!accepted || !mounted) return;
+    await _run(() async {
+      await library.deleteDamaged(problem);
+      await widget.controller.reconcileVideoCredits();
+    }, refresh: true);
+  }
 
   Widget _thumbnail(String? value) {
     const placeholder = Icon(Icons.ondemand_video, size: 40);
@@ -317,7 +367,10 @@ class _VideosPageState extends State<VideosPage> {
                         );
                         if (accepted && mounted) {
                           await _run(
-                            () => widget.controller.deleteVideo(entry.id),
+                            () => widget.controller.deleteVideo(
+                              entry.id,
+                              expectedRevision: entry.storageRevision,
+                            ),
                             refresh: true,
                           );
                         }

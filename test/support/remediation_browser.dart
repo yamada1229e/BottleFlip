@@ -139,11 +139,26 @@ Future<void> verifyMediaRepair() async {
 
   final store = createLocalFlipStore();
   final original = await store.load();
+  final stale = createLocalFlipStore();
+  final outdated = await stale.load();
+  await runLocalTransaction<void>(['videoChanges'], true, (tx, done) {
+    tx.objectStore('videoChanges').put('{'.toJS, 'damaged-credit'.toJS);
+    done(null);
+  });
+  check(
+    (await library.pendingChanges()).damaged == 1,
+    'Damaged receipt hidden',
+  );
   Future<FlipData> reconcile(FlipStore target, FlipData current) async {
-    final changes = await library.pendingChanges();
-    final next = applyVideoCredits(current, changes);
-    if (!identical(next, current)) await target.save(next);
-    await library.markChangesApplied(changes);
+    final pending = await library.pendingChanges();
+    final next = applyVideoCredits(current, pending.changes);
+    if (pending.changes.isNotEmpty) {
+      await (target as VideoCreditStore).saveVideoCredits(
+        next,
+        pending.changes,
+        changed: !identical(next, current),
+      );
+    }
     return next;
   }
 
@@ -158,7 +173,7 @@ Future<void> verifyMediaRepair() async {
   }
   check(failed, 'Missing injected archive write failure');
   check(
-    (await library.pendingChanges()).isNotEmpty,
+    (await library.pendingChanges()).changes.isNotEmpty,
     'Failed index update discarded the receipt',
   );
 
@@ -169,15 +184,45 @@ Future<void> verifyMediaRepair() async {
     'Reopening did not finish the receipt exactly once',
   );
   check(
-    (await library.pendingChanges()).isEmpty,
+    (await library.pendingChanges()).changes.isEmpty,
     'Committed receipt was not cleared',
   );
-  await library.delete(entry.id);
+  await library.delete(
+    entry.id,
+    expectedRevision: catalog.entries.single.storageRevision,
+  );
   check(
     (await library.inspect()).entries.isEmpty,
     'Media deletion did not commit',
   );
+  var staleRejected = false;
+  try {
+    await reconcile(stale, outdated);
+  } on SnapshotConflict {
+    staleRejected = true;
+  }
+  check(staleRejected, 'Old no-op consumed a deletion for a newer snapshot');
+  check(
+    (await library.pendingChanges()).changes.single.id == entry.id,
+    'A stale writer deleted the receipt',
+  );
+  final consumed = await library.pendingChanges();
   final deleted = await reconcile(reopened, reconciled);
+  var oldReceiptRejected = false;
+  try {
+    await (reopened as VideoCreditStore).saveVideoCredits(
+      deleted,
+      consumed.changes,
+      changed: false,
+    );
+  } on VideoChangesConflict {
+    oldReceiptRejected = true;
+  }
+  check(oldReceiptRejected, 'A completed receipt could be reapplied');
+  check(
+    (await library.pendingChanges()).damaged == 1,
+    'Normal reconciliation changed a damaged receipt',
+  );
   check(
     deleted.journal.videos.every((row) => row.id != entry.id),
     'Deleted credit remained',

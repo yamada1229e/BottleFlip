@@ -97,6 +97,7 @@ class VideoEntry {
     this.favorite = false,
     this.hasAudio,
     this.sourceVideoId,
+    this.storageRevision,
   });
   final String id, mime;
   final DateTime created;
@@ -106,6 +107,7 @@ class VideoEntry {
   final String? playerId, bottleId, sessionId, thumbnail;
   final bool favorite;
   final bool? hasAudio;
+  final String? storageRevision;
   final String? sourceVideoId;
   String get extension => mime.startsWith('video/mp4')
       ? 'mp4'
@@ -131,23 +133,25 @@ class VideoEntry {
     'source': sourceVideoId,
   };
 
-  factory VideoEntry.fromJson(Json value) => VideoEntry(
-    id: value['id'] as String,
-    created: DateTime.parse(value['at'] as String),
-    durationMs: value['duration'] as int,
-    mime: value['mime'] as String,
-    size: value['size'] as int,
-    width: value['width'] as int?,
-    height: value['height'] as int?,
-    fps: (value['fps'] as num?)?.toDouble(),
-    playerId: value['player'] as String?,
-    bottleId: value['bottle'] as String?,
-    sessionId: value['session'] as String?,
-    thumbnail: value['thumbnail'] as String?,
-    favorite: value['favorite'] as bool,
-    hasAudio: value['audio'] as bool?,
-    sourceVideoId: value['source'] as String?,
-  );
+  factory VideoEntry.fromJson(Json value, {String? storageRevision}) =>
+      VideoEntry(
+        id: value['id'] as String,
+        created: DateTime.parse(value['at'] as String),
+        durationMs: value['duration'] as int,
+        mime: value['mime'] as String,
+        size: value['size'] as int,
+        width: value['width'] as int?,
+        height: value['height'] as int?,
+        fps: (value['fps'] as num?)?.toDouble(),
+        playerId: value['player'] as String?,
+        bottleId: value['bottle'] as String?,
+        sessionId: value['session'] as String?,
+        thumbnail: value['thumbnail'] as String?,
+        favorite: value['favorite'] as bool,
+        hasAudio: value['audio'] as bool?,
+        sourceVideoId: value['source'] as String?,
+        storageRevision: storageRevision,
+      );
 }
 
 class MediaLink {
@@ -157,9 +161,11 @@ class MediaLink {
 }
 
 class VideoProblem {
-  const VideoProblem(this.id, {this.draft = false});
+  const VideoProblem(this.id, {this.draft = false, this.storageReference});
   final String? id;
   final bool draft;
+  // Opaque handle from the catalog, including storage keys with no display ID.
+  final Object? storageReference;
 }
 
 class VideoCatalog {
@@ -172,6 +178,15 @@ class VideoChange {
   const VideoChange(this.id, this.revision, this.credit);
   final String id, revision;
   final VideoCredit? credit;
+
+  bool sameReceipt(VideoChange other) {
+    if (id != other.id || revision != other.revision) return false;
+    final value = credit, latest = other.credit;
+    if (value == null || latest == null) return value == latest;
+    return value.at.isAtSameMomentAs(latest.at) &&
+        value.playerId == latest.playerId &&
+        value.clip == latest.clip;
+  }
 }
 
 FlipData applyVideoCredits(FlipData data, List<VideoChange> changes) {
@@ -186,7 +201,7 @@ FlipData applyVideoCredits(FlipData data, List<VideoChange> changes) {
     } else {
       final owner = players.contains(credit.playerId) ? credit.playerId : null;
       final current = credits[change.id];
-      if (current?.at != credit.at ||
+      if (current?.at.isAtSameMomentAs(credit.at) != true ||
           current?.playerId != owner ||
           current?.clip != credit.clip) {
         credits[change.id] = VideoCredit(
@@ -208,14 +223,14 @@ abstract interface class VideoLibrary {
   bool get supported;
   Future<VideoCatalog> inspect();
   Future<void> downloadRecovery(VideoProblem problem);
-  Future<List<VideoChange>> pendingChanges();
-  Future<void> markChangesApplied(List<VideoChange> changes);
+  Future<void> deleteDamaged(VideoProblem problem);
+  Future<({List<VideoChange> changes, int damaged})> pendingChanges();
   Future<MediaLink> play(String id);
   Future<void> download(String id);
   bool get canCut;
   Future<VideoEntry> cut(String id, String newId, int startMs, int endMs);
   Future<void> favorite(String id, bool value);
-  Future<void> delete(String id);
+  Future<void> delete(String id, {String? expectedRevision});
 }
 
 abstract interface class CameraPort {

@@ -1,33 +1,40 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
 
 import 'package:bottleflip/services/capture_ports.dart';
-import 'package:bottleflip/services/platform_web.dart' show openLocalDatabase;
+import 'package:bottleflip/services/platform_web.dart'
+    show openLocalDatabase, runLocalTransaction;
 import 'package:bottleflip/services/video_web.dart';
 import 'package:web/web.dart' as web;
 
 import 'indexeddb_browser.dart' show check;
 
 // Simulate the passage of time on a fixture that owns this isolated origin.
-Future<void> _age(String id) async {
-  final db = await openLocalDatabase();
-  final tx = db.transaction('recordingDrafts'.toJS, 'readwrite');
-  final store = tx.objectStore('recordingDrafts');
-  final request = store.get(id.toJS);
-  final done = Completer<void>();
-  request.onsuccess = ((web.Event _) {
-    final head =
-        jsonDecode((request.result as JSString).toDart) as Map<String, dynamic>;
-    head['touched'] = 0;
-    store.put(jsonEncode(head).toJS, id.toJS);
-  }).toJS;
-  tx.oncomplete = ((web.Event _) => done.complete()).toJS;
-  tx.onabort = ((web.Event _) => done.completeError(
-    StateError('fixture failed'),
-  )).toJS;
-  await done.future;
-}
+Future<void> ageDraft(String id) => runLocalTransaction<void>(
+  ['recordingDrafts', 'recordingOwners'],
+  true,
+  (tx, done) {
+    final store = tx.objectStore('recordingDrafts');
+    final request = store.get(id.toJS);
+    request.onsuccess = ((web.Event _) {
+      final head = jsonDecode(
+        (request.result as JSString).toDart,
+      ) as Map<String, dynamic>;
+      head['touched'] = 0;
+      store.put(jsonEncode(head).toJS, id.toJS);
+      final owners = tx.objectStore('recordingOwners');
+      final owner = owners.get(id.toJS);
+      owner.onsuccess = ((web.Event _) {
+        final value = owner.result as JSObject;
+        value.setProperty('touched'.toJS, 0.toJS);
+        owners.put(value, id.toJS);
+        done(null);
+      }).toJS;
+    }).toJS;
+  },
+);
 
 Future<void> verifyDraftRecovery() async {
   const id = 'interrupted-fixture';
@@ -89,7 +96,7 @@ Future<void> verifyDraftRecovery() async {
       )).toJS;
       check(await count.future == 0, 'Discard left private data in $name');
     }
-    await _age(id);
+    await ageDraft(id);
     step = 'read interrupted metadata';
     final entry = (await library.inspect()).entries.single;
     check(
@@ -110,7 +117,7 @@ Future<void> verifyDraftRecovery() async {
     } finally {
       link.release();
     }
-    await library.delete(id);
+    await library.delete(id, expectedRevision: entry.storageRevision);
     check(
       (await library.inspect()).entries.isEmpty,
       'Deleted draft remained visible',

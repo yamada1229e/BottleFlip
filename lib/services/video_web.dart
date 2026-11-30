@@ -9,15 +9,16 @@ import '../domain/models.dart';
 import 'capture_ports.dart';
 import 'clip_web.dart';
 import 'platform_web.dart' show runLocalTransaction;
+import 'video_change_web.dart';
 
 part 'recording_draft_web.dart';
+part 'video_recovery_web.dart';
 
 const recordingStore = 'recordings';
-const _changesStore = 'videoChanges';
 
 void _writeVideoChange(web.IDBTransaction tx, String id, VideoEntry? entry) {
   tx
-      .objectStore(_changesStore)
+      .objectStore(videoChangesStore)
       .put(
         jsonEncode({
           'version': web.window.crypto.randomUUID(),
@@ -49,11 +50,20 @@ extension type _VideoRow._(JSObject _) implements JSObject {
 String? _keyString(JSAny? value) =>
     value.isA<JSString>() ? (value as JSString).toDart : null;
 
-VideoEntry _decodeVideo(String raw, String? id) {
+String _videoInfo(VideoEntry entry, {String? revision}) => jsonEncode({
+  ...entry.toJson(),
+  'revision': revision ?? web.window.crypto.randomUUID(),
+});
+
+VideoEntry _decodeVideo(String raw, String? id, {String? draftRevision}) {
   if (raw.length > 64 * 1024 || id == null) {
     throw const FormatException('Invalid video metadata');
   }
-  final entry = VideoEntry.fromJson(jsonDecode(raw) as Json);
+  final json = jsonDecode(raw) as Json;
+  final entry = VideoEntry.fromJson(
+    json,
+    storageRevision: draftRevision ?? json['revision'] as String?,
+  );
   if (entry.id != id ||
       entry.size < 1 ||
       entry.size > _maxVideoBytes ||
@@ -92,31 +102,40 @@ void _readVideoRow(
   web.IDBTransaction tx,
   String id,
   void Function(_VideoRow?) use,
+) => _readMediaValue(tx.objectStore(recordingStore), id.toJS, (value) {
+  use(value.isUndefinedOrNull ? null : value as _VideoRow);
+});
+
+void _readMediaValue(
+  web.IDBObjectStore store,
+  JSAny key,
+  void Function(JSAny?) use,
 ) {
-  final read = tx.objectStore(recordingStore).get(id.toJS);
+  final read = store.get(key);
   read.onsuccess = ((web.Event _) {
     try {
-      use(read.result.isUndefinedOrNull ? null : read.result as _VideoRow);
+      use(read.result);
     } catch (_) {
-      tx.abort();
+      store.transaction.abort();
     }
   }).toJS;
 }
 
-Future<void> storeRecording(VideoEntry entry, web.Blob blob) =>
-    _mediaTransaction<void>([recordingStore, _changesStore], true, (
-      tx,
-      finish,
-    ) {
-      tx
-          .objectStore(recordingStore)
-          .add(
-            _VideoRow(info: jsonEncode(entry.toJson()), blob: blob),
-            entry.id.toJS,
-          );
-      _writeVideoChange(tx, entry.id, entry);
-      finish(null);
-    });
+Future<void> storeRecording(VideoEntry entry, web.Blob blob) {
+  if (entry.id.startsWith(_draftPrefix)) {
+    throw const CaptureException(CaptureIssue.invalidData);
+  }
+  return _mediaTransaction<void>([recordingStore, videoChangesStore], true, (
+    tx,
+    finish,
+  ) {
+    tx
+        .objectStore(recordingStore)
+        .add(_VideoRow(info: _videoInfo(entry), blob: blob), entry.id.toJS);
+    _writeVideoChange(tx, entry.id, entry);
+    finish(null);
+  });
+}
 
 class _WebVideoLibrary implements VideoLibrary {
   @override
@@ -162,6 +181,13 @@ class _WebVideoLibrary implements VideoLibrary {
     await _videoTransaction<void>(false, (store, finish) {
       final indexed = <String>{};
       final rows = store.index('metadata').openKeyCursor();
+      void addProblem(web.IDBCursor cursor, JSAny key) {
+        _readMediaValue(store, key, (value) {
+          problems.add(_damagedMedia(key, value, draft: false));
+          cursor.continue_();
+        });
+      }
+
       void examineUnindexed() {
         final keys = store.openKeyCursor();
         keys.onsuccess = ((web.Event _) {
@@ -172,9 +198,10 @@ class _WebVideoLibrary implements VideoLibrary {
           final cursor = keys.result as web.IDBCursor;
           final id = _keyString(cursor.key);
           if (id == null || !indexed.contains(id)) {
-            problems.add(VideoProblem(id));
+            addProblem(cursor, cursor.key!);
+          } else {
+            cursor.continue_();
           }
-          cursor.continue_();
         }).toJS;
       }
 
@@ -185,12 +212,17 @@ class _WebVideoLibrary implements VideoLibrary {
         }
         final cursor = rows.result as web.IDBCursor;
         final id = _keyString(cursor.primaryKey);
+        // Non-string keys are handled by the primary-key cursor.
         if (id != null) {
           indexed.add(id);
           try {
+            if (id.startsWith(_draftPrefix)) {
+              throw const FormatException('Invalid finalized key');
+            }
             entries.add(_decodeVideo((cursor.key as JSString).toDart, id));
           } catch (_) {
-            problems.add(VideoProblem(id));
+            addProblem(cursor, cursor.primaryKey!);
+            return;
           }
         }
         cursor.continue_();
@@ -202,97 +234,32 @@ class _WebVideoLibrary implements VideoLibrary {
   }
 
   @override
-  Future<void> downloadRecovery(VideoProblem problem) async {
-    final id = problem.id;
-    if (id == null) throw const CaptureException(CaptureIssue.invalidData);
-    final blob = await _mediaTransaction<web.Blob?>(
-      [recordingStore, _partsStore],
-      false,
-      (tx, finish) {
-        if (problem.draft) {
-          _rawParts(tx, id, finish);
-          return;
-        }
-        _readVideoRow(tx, id, (row) {
-          final media = row?.getProperty<JSAny?>('blob'.toJS);
-          if (media.isA<web.Blob>()) {
-            finish(media as web.Blob);
+  Future<void> downloadRecovery(VideoProblem problem) =>
+      _downloadDamaged(problem);
+
+  @override
+  Future<void> deleteDamaged(VideoProblem problem) => _deleteDamaged(problem);
+
+  @override
+  Future<({List<VideoChange> changes, int damaged})> pendingChanges() =>
+      _mediaTransaction([videoChangesStore], false, (tx, finish) {
+        final result = <VideoChange>[];
+        var damaged = 0;
+        final request = tx.objectStore(videoChangesStore).openCursor();
+        request.onsuccess = ((web.Event _) {
+          if (request.result.isUndefinedOrNull) {
+            finish((changes: result, damaged: damaged));
             return;
           }
-          final partsId = _keyString(row?.getProperty<JSAny?>('partsId'.toJS));
-          if (partsId == null) {
-            finish(null);
+          final cursor = request.result as web.IDBCursorWithValue;
+          final change = decodeVideoChange(cursor.key, cursor.value);
+          if (change == null) {
+            damaged++;
           } else {
-            _rawParts(tx, partsId, finish);
+            result.add(change);
           }
-        });
-      },
-    );
-    if (blob == null || blob.size < 1 || blob.size > _maxVideoBytes) {
-      throw const CaptureException(CaptureIssue.invalidData);
-    }
-    final mime = blob.type.split(';').first;
-    final extension = switch (mime) {
-      'video/webm' => 'webm',
-      'video/mp4' => 'mp4',
-      'video/quicktime' => 'mov',
-      _ => 'bin',
-    };
-    downloadVideoBlob(
-      blob.slice(0, blob.size, 'application/octet-stream'),
-      'bottleflip-recovery.$extension',
-    );
-  }
-
-  @override
-  Future<List<VideoChange>> pendingChanges() =>
-      _mediaTransaction([_changesStore], false, (tx, finish) {
-        final result = <VideoChange>[];
-        final request = tx.objectStore(_changesStore).openCursor();
-        request.onsuccess = ((web.Event _) {
-          try {
-            if (request.result.isUndefinedOrNull) {
-              finish(result);
-              return;
-            }
-            final cursor = request.result as web.IDBCursorWithValue;
-            final id = (cursor.key as JSString).toDart;
-            final value = jsonDecode((cursor.value as JSString).toDart) as Json;
-            final credit = value['credit'];
-            result.add(
-              VideoChange(
-                id,
-                value['version'] as String,
-                credit == null ? null : VideoCredit.fromJson(credit as Json),
-              ),
-            );
-            cursor.continue_();
-          } catch (_) {
-            tx.abort();
-          }
+          cursor.continue_();
         }).toJS;
-      });
-
-  @override
-  Future<void> markChangesApplied(List<VideoChange> changes) =>
-      _mediaTransaction([_changesStore], true, (tx, finish) {
-        final store = tx.objectStore(_changesStore);
-        for (final change in changes) {
-          final key = change.id.toJS;
-          final read = store.get(key);
-          read.onsuccess = ((web.Event _) {
-            try {
-              if (read.result.isA<JSString>()) {
-                final value =
-                    jsonDecode((read.result as JSString).toDart) as Json;
-                if (value['version'] == change.revision) store.delete(key);
-              }
-            } catch (_) {
-              tx.abort();
-            }
-          }).toJS;
-        }
-        finish(null);
       });
 
   Future<({VideoEntry info, web.Blob blob})?> _readVideo(String id) async {
@@ -303,32 +270,39 @@ class _WebVideoLibrary implements VideoLibrary {
           ? null
           : (info: VideoEntry.fromJson(draft.info!), blob: blob);
     }
-    return _mediaTransaction([recordingStore, _partsStore], false, (
-      tx,
-      finish,
-    ) {
-      _readVideoRow(tx, id, (row) {
-        if (row == null) {
-          finish(null);
-          return;
-        }
-        final info = _decodeVideo(row.info, id);
-        if (row.blob case final blob?) {
-          finish((
-            info: info,
-            blob: blob,
-          )); // Saved in an earlier version or a clip.
-        } else {
-          _assembleParts(
-            tx,
-            row.partsId!,
-            row.partCount!,
-            info,
-            (blob) => finish((info: info, blob: blob)),
-          );
-        }
-      });
-    });
+    return _mediaTransaction(
+      [recordingStore, _partsStore, _draftStore, _ownersStore],
+      false,
+      (tx, finish) {
+        _readVideoRow(tx, id, (row) {
+          if (row == null) {
+            finish(null);
+            return;
+          }
+          final info = _decodeVideo(row.info, id);
+          if (row.blob case final blob?) {
+            finish((
+              info: info,
+              blob: blob,
+            )); // Saved in an earlier version or a clip.
+          } else {
+            _withFinalizedParts(tx, id, row.partsId, (owned) {
+              if (owned == null) {
+                finish(null);
+                return;
+              }
+              _assembleParts(
+                tx,
+                owned,
+                row.partCount!,
+                info,
+                (blob) => finish((info: info, blob: blob)),
+              );
+            });
+          }
+        });
+      },
+    );
   }
 
   @override
@@ -368,8 +342,8 @@ class _WebVideoLibrary implements VideoLibrary {
     await _mediaTransaction<void>([recordingStore], true, (tx, finish) {
       _readVideoRow(tx, id, (row) {
         if (row != null) {
-          final updated = _decodeVideo(row.info, id).toJson()
-            ..['favorite'] = value;
+          _decodeVideo(row.info, id);
+          final updated = (jsonDecode(row.info) as Json)..['favorite'] = value;
           tx
               .objectStore(recordingStore)
               .put(
@@ -388,36 +362,28 @@ class _WebVideoLibrary implements VideoLibrary {
   }
 
   @override
-  Future<void> delete(String id) async {
-    if (id.startsWith(_draftPrefix)) {
-      await _mediaTransaction<void>([_partsStore, _draftStore], true, (
-        tx,
-        finish,
-      ) {
-        _readHeader(tx, id, (head) {
-          if (head != null && !_staleDraft(head)) {
-            throw StateError('Draft is active');
+  Future<void> delete(String id, {String? expectedRevision}) =>
+      _mediaTransaction<void>(_mediaOwnershipStores, true, (tx, finish) {
+        final draft = id.startsWith(_draftPrefix);
+        final store = tx.objectStore(draft ? _draftStore : recordingStore);
+        _readMediaValue(store, id.toJS, (raw) {
+          if (raw.isUndefinedOrNull) throw StateError('Video already changed');
+          if (draft) {
+            final header = _header(raw)!;
+            if (expectedRevision == null ||
+                (raw as JSString).toDart != expectedRevision ||
+                !_staleDraft(header)) {
+              throw StateError('Draft revision changed');
+            }
+            _removeDraft(tx, id.toJS, damaged: false, finish: finish);
+          } else {
+            final row = raw as _VideoRow;
+            final entry = _decodeVideo(row.info, id);
+            if (entry.storageRevision != expectedRevision) {
+              throw StateError('Recording revision changed');
+            }
+            _removeRecording(tx, id.toJS, raw, finish);
           }
-          _eraseParts(tx, id);
-          finish(null);
         });
       });
-      return;
-    }
-    await _mediaTransaction<void>(
-      [recordingStore, _partsStore, _changesStore],
-      true,
-      (tx, finish) {
-        _readVideoRow(tx, id, (row) {
-          if (row?.partsId case final partsId?
-              when partsId.startsWith(_draftPrefix)) {
-            tx.objectStore(_partsStore).delete(_partRange(partsId));
-          }
-          tx.objectStore(recordingStore).delete(id.toJS);
-          if (row != null) _writeVideoChange(tx, id, null);
-          finish(null);
-        });
-      },
-    );
-  }
 }

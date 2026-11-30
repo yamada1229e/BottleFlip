@@ -2,14 +2,71 @@ part of 'video_web.dart';
 
 const _draftStore = 'recordingDrafts';
 const _partsStore = 'recordingParts';
+const _ownersStore = 'recordingOwners';
 const _draftPrefix = 'interrupted-';
 const _maxParts = 4096;
 const _maxVideoBytes = 96 * 1024 * 1024;
 
-// No age-based deletion. A suspended tab can still finish a recording unless
-// the user explicitly deletes its stale draft, fenced by the part count.
-bool _staleDraft(Json header) =>
-    DateTime.now().millisecondsSinceEpoch - (header['touched'] as int) >= 60000;
+bool _staleAt(int touched) =>
+    DateTime.now().millisecondsSinceEpoch - touched >= 60000;
+bool _staleDraft(Json header) => _staleAt(header['touched'] as int);
+
+typedef _PartOwner = ({
+  String? writer,
+  String? recording,
+  int count,
+  int touched,
+});
+
+void _readPartOwner(
+  web.IDBTransaction tx,
+  String id,
+  void Function(_PartOwner?) use,
+) {
+  final request = tx.objectStore(_ownersStore).get(id.toJS);
+  request.onsuccess = ((web.Event _) {
+    try {
+      final owner = _mediaObject(request.result);
+      if (owner == null && request.result.isUndefinedOrNull) {
+        use(null);
+      } else if (_keyString(owner!.getProperty<JSAny?>('recording'.toJS))
+          case final String recording) {
+        use((writer: null, recording: recording, count: 0, touched: 0));
+      } else {
+        use((
+          writer: (owner.getProperty<JSString>('writer'.toJS)).toDart,
+          recording: null,
+          count: (owner.getProperty<JSNumber>('count'.toJS)).toDartInt,
+          touched: (owner.getProperty<JSNumber>('touched'.toJS)).toDartInt,
+        ));
+      }
+    } catch (_) {
+      tx.abort();
+    }
+  }).toJS;
+}
+
+void _writePartOwner(web.IDBTransaction tx, String id, Json value) {
+  tx.objectStore(_ownersStore).put(value.jsify(), id.toJS);
+}
+
+void _withRecordingReferences(
+  web.IDBTransaction tx,
+  String partsId,
+  void Function(List<JSAny>) use,
+) {
+  final request = tx
+      .objectStore(recordingStore)
+      .index('partsOwner')
+      .getAllKeys(partsId.toJS, 2);
+  request.onsuccess = ((web.Event _) {
+    try {
+      use((request.result as JSArray<JSAny>).toDart);
+    } catch (_) {
+      tx.abort();
+    }
+  }).toJS;
+}
 
 web.IDBKeyRange _partRange(String id) => web.IDBKeyRange.bound(
   [id.toJS, 0.toJS].toJS,
@@ -48,8 +105,13 @@ void _readHeader(web.IDBTransaction tx, String id, void Function(Json?) use) {
 }
 
 void _eraseParts(web.IDBTransaction tx, String id) {
-  tx.objectStore(_draftStore).delete(id.toJS);
   tx.objectStore(_partsStore).delete(_partRange(id));
+  tx.objectStore(_ownersStore).delete(id.toJS);
+}
+
+void _eraseDraft(web.IDBTransaction tx, String id) {
+  tx.objectStore(_draftStore).delete(id.toJS);
+  _eraseParts(tx, id);
 }
 
 Future<void> _recoverableDrafts(
@@ -66,7 +128,7 @@ Future<void> _recoverableDrafts(
     final id = _keyString(cursor.key);
     try {
       final raw = (cursor.value as JSString).toDart;
-      final row = _decodeVideo(raw, id);
+      final row = _decodeVideo(raw, id, draftRevision: raw);
       final info = _header(cursor.value)!;
       final count = info['count'] as int;
       if (id == null ||
@@ -77,7 +139,7 @@ Future<void> _recoverableDrafts(
       }
       if (_staleDraft(info)) entries.add(row);
     } catch (_) {
-      problems.add(VideoProblem(id, draft: true));
+      problems.add(_damagedMedia(cursor.key!, cursor.value, draft: true));
     }
     cursor.continue_();
   }).toJS;
@@ -169,13 +231,39 @@ class RecordingDraft {
   final VideoEntry metadata;
   final void Function(CaptureIssue) onPressure;
   late final String id = metadata.id;
+  late final String _writer = web.window.crypto.randomUUID();
   Future<void> _writes = Future.value();
   final _tail = <web.Blob>[];
   var _committed = 0, _bytes = 0, _queued = 0, _queuedBytes = 0;
-  bool _failed = false;
+  bool _failed = false, _changing = false, _closed = false;
+  VideoEntry? _publication;
   int durationMs = 0;
 
+  void _checkWriter(web.IDBTransaction tx, void Function() use) {
+    _readPartOwner(tx, id, (owner) {
+      _readHeader(tx, id, (head) {
+        if (owner == null && head == null && _committed == 0) {
+          // A draft without durable parts can claim the ID on its first write.
+          _withRecordingReferences(tx, id, (references) {
+            if (references.isNotEmpty) {
+              throw StateError('Recording already owns these parts');
+            }
+            use();
+          });
+        } else if (owner?.writer == _writer &&
+            owner?.count == _committed &&
+            head?['writer'] == _writer &&
+            head?['count'] == _committed) {
+          use();
+        } else {
+          throw StateError('Draft ownership changed');
+        }
+      });
+    });
+  }
+
   void append(web.Blob part, int elapsed) {
+    if (_closed || _changing) return;
     durationMs = elapsed;
     _queued++;
     _queuedBytes += part.size;
@@ -187,29 +275,36 @@ class RecordingDraft {
     _writes = _writes.then((_) async {
       try {
         if (!_failed) {
-          await _mediaTransaction<void>([_draftStore, _partsStore], true, (
-            tx,
-            finish,
-          ) {
-            _readHeader(tx, id, (old) {
-              if ((old?['count'] ?? 0) != _committed ||
-                  _committed >= _maxParts) {
-                throw StateError('Draft changed in another tab');
-              }
-              final info = metadata.toJson()
-                ..addAll({
+          await _mediaTransaction<void>(
+            [_draftStore, _partsStore, _ownersStore, recordingStore],
+            true,
+            (tx, finish) {
+              _checkWriter(tx, () {
+                if (_committed >= _maxParts) {
+                  throw StateError('Draft part limit reached');
+                }
+                final touched = DateTime.now().millisecondsSinceEpoch;
+                final info = metadata.toJson()
+                  ..addAll({
+                    'count': _committed + 1,
+                    'size': _bytes + part.size,
+                    'duration': elapsed,
+                    'touched': touched,
+                    'writer': _writer,
+                  });
+                tx
+                    .objectStore(_partsStore)
+                    .add(part, [id.toJS, _committed.toJS].toJS);
+                tx.objectStore(_draftStore).put(jsonEncode(info).toJS, id.toJS);
+                _writePartOwner(tx, id, {
+                  'writer': _writer,
                   'count': _committed + 1,
-                  'size': _bytes + part.size,
-                  'duration': elapsed,
-                  'touched': DateTime.now().millisecondsSinceEpoch,
+                  'touched': touched,
                 });
-              tx
-                  .objectStore(_partsStore)
-                  .add(part, [id.toJS, _committed.toJS].toJS);
-              tx.objectStore(_draftStore).put(jsonEncode(info).toJS, id.toJS);
-              finish(null);
-            });
-          });
+                finish(null);
+              });
+            },
+          );
           _committed++;
           _bytes += part.size;
           return;
@@ -227,15 +322,33 @@ class RecordingDraft {
   }
 
   Future<void> discard() async {
-    await _writes;
-    await _mediaTransaction<void>([_partsStore, _draftStore], true, (
-      tx,
-      finish,
-    ) {
-      _eraseParts(tx, id);
-      finish(null);
+    if (_closed) return;
+    await _change(() async {
+      await _writes;
+      await _mediaTransaction<void>(
+        [_partsStore, _draftStore, _ownersStore, recordingStore],
+        true,
+        (tx, finish) {
+          _checkWriter(tx, () {
+            if (_committed != 0) _eraseDraft(tx, id);
+            finish(null);
+          });
+        },
+      );
     });
-    _tail.clear();
+  }
+
+  Future<T> _change<T>(Future<T> Function() action) async {
+    if (_changing || _closed) throw const CaptureException(CaptureIssue.busy);
+    _changing = true;
+    try {
+      final result = await action();
+      _closed = true;
+      _tail.clear();
+      return result;
+    } finally {
+      _changing = false;
+    }
   }
 
   Future<web.Blob> file() async {
@@ -257,45 +370,62 @@ class RecordingDraft {
     return _bytes + _tail.fold<int>(0, (size, blob) => size + blob.size);
   }
 
-  Future<void> save(VideoEntry entry) async {
+  Future<VideoEntry> save(VideoEntry requested) => _change(() async {
+    final entry = _publication ?? requested;
     final byteCount = await size();
     final count = _committed + _tail.length;
-    if (byteCount != entry.size ||
+    if (entry.id.startsWith(_draftPrefix) ||
+        byteCount != entry.size ||
         byteCount < 1 ||
         byteCount > _maxVideoBytes ||
         count < 1 ||
         count > _maxParts) {
       throw const CaptureException(CaptureIssue.invalidData);
     }
-    await _mediaTransaction<void>(
-      [recordingStore, _partsStore, _draftStore, _changesStore],
+    _publication = entry;
+    return _mediaTransaction<VideoEntry>(
+      [
+        recordingStore,
+        _partsStore,
+        _draftStore,
+        _ownersStore,
+        videoChangesStore,
+      ],
       true,
       (tx, finish) {
-        _readHeader(tx, id, (head) {
-          if ((head?['count'] ?? 0) != _committed) {
-            throw StateError('Draft changed');
+        _readPartOwner(tx, id, (owner) {
+          if (owner?.recording == entry.id) {
+            _readVideoRow(tx, entry.id, (row) {
+              if (row == null || row.partsId != id) {
+                throw StateError('Committed recording is missing');
+              }
+              finish(_decodeVideo(row.info, entry.id));
+            });
+            return;
           }
-          final parts = tx.objectStore(_partsStore);
-          for (final (index, chunk) in _tail.indexed) {
-            parts.add(chunk, [id.toJS, (_committed + index).toJS].toJS);
-          }
-          // Publish existing chunks and any retried tail in one transaction.
-          tx
-              .objectStore(recordingStore)
-              .add(
-                _VideoRow(
-                  info: jsonEncode(entry.toJson()),
-                  partsId: id,
-                  partCount: count,
-                ),
-                entry.id.toJS,
-              );
-          tx.objectStore(_draftStore).delete(id.toJS);
-          _writeVideoChange(tx, entry.id, entry);
-          finish(null);
+          _checkWriter(tx, () {
+            final parts = tx.objectStore(_partsStore);
+            for (final (index, chunk) in _tail.indexed) {
+              parts.add(chunk, [id.toJS, (_committed + index).toJS].toJS);
+            }
+            // Publish existing chunks and any retried tail in one transaction.
+            tx
+                .objectStore(recordingStore)
+                .add(
+                  _VideoRow(
+                    info: _videoInfo(entry),
+                    partsId: id,
+                    partCount: count,
+                  ),
+                  entry.id.toJS,
+                );
+            tx.objectStore(_draftStore).delete(id.toJS);
+            _writePartOwner(tx, id, {'recording': entry.id});
+            _writeVideoChange(tx, entry.id, entry);
+            finish(entry);
+          });
         });
       },
     );
-    _tail.clear();
-  }
+  });
 }

@@ -164,6 +164,8 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     setState(() => _working = true);
     try {
       await action();
+    } on CaptureSessionConflict {
+      // The recovery actions below explain how to resolve the conflict.
     } on CaptureException catch (error) {
       if (mounted) message(context, captureMessage(context, error.issue));
     } catch (_) {
@@ -343,6 +345,76 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     );
   }
 
+  List<Widget> _saveRecovery(BuildContext context) {
+    final changed = controller.captureSaveConflict;
+    return [
+      Text(
+        changed
+            ? context.t(
+                '別タブの復元や変更で計測の保存先が変わりました。このセッションの救出ファイルを保存してから、保留を解除できます。',
+                'Another tab restored or changed the archive. Save a recovery file for this session to clear the pending measurement.',
+              )
+            : context.t(
+                '未保存の計測があります。空き容量を確保して保存を再試行してください。',
+                'Measurement is awaiting storage. Free storage and retry saving.',
+              ),
+      ),
+      if (!changed)
+        TextButton.icon(
+          onPressed: _busy ? null : () => _run(controller.retryCaptureSave),
+          icon: const Icon(Icons.save_outlined),
+          label: Text(context.t('計測の保存を再試行', 'Retry saving measurement')),
+        ),
+      TextButton(
+        onPressed: _busy
+            ? null
+            : () => _run(() async {
+                final result = await controller.exportUnsavedCapture();
+                if (!context.mounted || result == BackupSaveResult.cancelled) {
+                  return;
+                }
+                message(
+                  context,
+                  result == BackupSaveResult.saved
+                      ? context.t('ファイルを保存しました', 'File saved')
+                      : context.t(
+                          'ダウンロードを開始しました。保存先を確認してください。',
+                          'Download started. Check the destination.',
+                        ),
+                );
+              }),
+        child: Text(
+          changed
+              ? context.t('救出ファイルを保存', 'Save recovery file')
+              : context.t('未保存の計測をバックアップ', 'Back up unsaved measurements'),
+        ),
+      ),
+      if (changed && controller.captureRecovery != null)
+        TextButton(
+          onPressed: _busy
+              ? null
+              : () async {
+                  final confirmed = await confirm(
+                    context,
+                    context.t('保留中の計測を終了', 'Close pending measurement'),
+                    context.t(
+                      '救出ファイルが保存済みか確認してください。現在の履歴と復元前データは保持されます。救出ファイルをインポートすると、履歴全体がこのセッションに置き換わります。',
+                      'Verify the recovery file was saved. Closing keeps the current history and undo copy. Importing the recovery file replaces your history with this session.',
+                    ),
+                    action: context.t('保存を確認して終了', 'File saved, close session'),
+                  );
+                  if (!confirmed || !context.mounted) return;
+                  await _run(() async {
+                    controller.closeConflictedCapture(
+                      downloadedFileVerified: true,
+                    );
+                  });
+                },
+          child: Text(context.t('保留中の計測を終了', 'Close pending measurement')),
+        ),
+    ];
+  }
+
   Widget? _modeHint(BuildContext context, CaptureMode mode) {
     final issue = controller.unavailable(mode);
     return issue == null ? null : Text(captureMessage(context, issue));
@@ -481,53 +553,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                       ),
                     ),
                     const SizedBox(height: 12),
-                    if (controller.captureSaveFailed) ...[
-                      Text(
-                        context.t(
-                          '未保存の計測があります。空き容量を確保して保存を再試行してください。',
-                          'Measurement is awaiting storage. Free storage and retry saving.',
-                        ),
-                      ),
-                      TextButton.icon(
-                        onPressed: _busy
-                            ? null
-                            : () => _run(controller.retryCaptureSave),
-                        icon: const Icon(Icons.save_outlined),
-                        label: Text(
-                          context.t('計測の保存を再試行', 'Retry saving measurement'),
-                        ),
-                      ),
-                      TextButton(
-                        onPressed: _busy
-                            ? null
-                            : () => _run(() async {
-                                final result = await controller
-                                    .exportUnsavedCapture();
-                                if (!context.mounted ||
-                                    result == BackupSaveResult.cancelled) {
-                                  return;
-                                }
-                                message(
-                                  context,
-                                  result == BackupSaveResult.saved
-                                      ? context.t(
-                                          '未保存の計測を含むバックアップを保存しました',
-                                          'Backup with unsaved measurements saved',
-                                        )
-                                      : context.t(
-                                          'ダウンロードを開始しました。保存先を確認してください。',
-                                          'Download started. Check the destination.',
-                                        ),
-                                );
-                              }),
-                        child: Text(
-                          context.t(
-                            '未保存の計測をバックアップ',
-                            'Back up unsaved measurements',
-                          ),
-                        ),
-                      ),
-                    ],
+                    if (controller.captureSaveFailed) ..._saveRecovery(context),
                     if (active != null) ...[
                       StatusPill(
                         controller.currentMode == null
@@ -596,7 +622,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
                             ),
                           ),
                           FilledButton(
-                            onPressed: _busy
+                            onPressed: _busy || controller.captureSaveConflict
                                 ? null
                                 : () => _run(() async {
                                     await controller.finish();

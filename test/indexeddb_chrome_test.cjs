@@ -10,7 +10,7 @@ const root = resolve(__dirname, "..");
 const optionalVideo = process.env.BOTTLEFLIP_TEST_VIDEO;
 const largeArchive = process.env.BOTTLEFLIP_TEST_LARGE === "1";
 const requestedSchema = Number(process.env.BOTTLEFLIP_TEST_IDB || 1);
-const legacySchema = [1, 3, 4, 5].includes(requestedSchema) ? requestedSchema : 1;
+const legacySchema = [1, 3, 4, 5, 6].includes(requestedSchema) ? requestedSchema : 1;
 const entry = String.raw`
 import 'dart:js_interop';
 import 'package:web/web.dart' as web;
@@ -18,12 +18,17 @@ import '../../test/support/indexeddb_browser.dart';
 import '../../test/support/capture_browser.dart';
 import '../../test/support/vision_browser.dart';
 import '../../test/support/remediation_browser.dart';
+import '../../test/support/media_security_browser.dart';
 
 Future<void> phase(String label) async {
   await web.window.fetch('/phase'.toJS, web.RequestInit(method: 'POST', body: label.toJS)).toDart;
 }
 
 Future<void> main() async {
+  if (Uri.base.queryParameters['mediaPeer'] == '1') {
+    installMediaPeer();
+    return;
+  }
   var result = 'PASS: IndexedDB migration, legacy writer rejection, undo, camera quality, local recording and the shipped model on photos';
   try {
     final legacy = int.parse(Uri.base.queryParameters['db'] ?? '1');
@@ -40,6 +45,9 @@ Future<void> main() async {
     await phase('damaged recordings and receipts');
     await verifyMediaRepair();
     await verifyBackupExport();
+    await phase('recording ownership in two tabs');
+    await verifyMediaOwnership();
+    result = result + '\\nPASS: two-tab recording ownership, revision conflicts and individual recovery/deletion';
     result = result + '\nPASS: segmented restore/undo after a quota error, broken metadata isolation, video credits, file picker outcomes (large: $large)';
     if (Uri.base.queryParameters['video'] == '1') {
       result = result + '\n' + await reviewPublicFlipVideo();
@@ -105,7 +113,7 @@ async function runInChrome(scratch, env, bundle) {
   const server = createServer((request, response) => {
     if (new URL(request.url, 'http://localhost').pathname === '/' && request.method === 'GET') {
       response.setHeader("Content-Type", "text/html; charset=utf-8");
-      response.setHeader('Content-Security-Policy', "connect-src 'self'");
+      response.setHeader('Content-Security-Policy', "connect-src 'self' blob:");
       response.end('<!doctype html><body><script src="/fixture.js"></script><script src="/bottle-detector.js"></script><script defer src="/test.js"></script></body>');
     } else if (assets.has(request.url) && request.method === 'GET') {
       const [path, type] = assets.get(request.url);
@@ -202,7 +210,7 @@ async function runInChrome(scratch, env, bundle) {
   const browser = spawn(chrome, [
     "--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking",
     "--disable-component-update", "--disable-sync", "--no-default-browser-check",
-    "--disable-extensions", "--no-proxy-server", "--remote-debugging-port=0",
+    "--disable-extensions", "--disable-popup-blocking", "--no-proxy-server", "--remote-debugging-port=0",
     "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
     "--user-data-dir=" + join(scratch, "browser"), "http://127.0.0.1:" + server.address().port + "/?db=" + legacySchema + (optionalVideo ? "&video=1" : "") + (largeArchive ? "&large=1" : ""),
   ], { env, stdio: "ignore", windowsHide: true });

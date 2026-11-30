@@ -96,7 +96,12 @@ class FlipController extends ChangeNotifier {
   Future<void>? _captureWrite;
   Future<PracticeSession?>? _finishing;
   bool _captureSaveFailed = false;
+  bool _captureSaveConflict = false;
+  BackupSaveResult? _captureRecovery;
   Future<void>? _videoReconciliation;
+  int _videoCreditProblems = 0;
+
+  int get videoCreditProblems => _videoCreditProblems;
   Timer? _tick, _reconnect;
   Stopwatch? _sessionTime;
   final _sampleClock = Stopwatch()..start();
@@ -153,6 +158,8 @@ class FlipController extends ChangeNotifier {
 
   bool get manuallyPaused => _manuallyPaused;
   bool get captureSaveFailed => _captureSaveFailed;
+  bool get captureSaveConflict => _captureSaveConflict;
+  BackupSaveResult? get captureRecovery => _captureRecovery;
   bool get captureSavePending => _pendingCapture != null || _finishing != null;
   int get sessionElapsedMs =>
       _progress?.elapsed(_sessionTime!.elapsedMilliseconds) ?? 0;
@@ -220,17 +227,19 @@ class FlipController extends ChangeNotifier {
     bool checkGoals = false,
     SnapshotWrite kind = SnapshotWrite.save,
     String? redactPlayerId,
+    List<VideoChange> videoChanges = const [],
   }) {
     final work = _writes.then((_) async {
       final previous = _data;
       final result = update(previous);
       var next = result is FlipData ? result : await result;
-      if (identical(next, previous)) return;
-      final hits = announce || checkGoals
+      final changed = !identical(next, previous);
+      if (!changed && videoChanges.isEmpty) return;
+      final hits = changed && (announce || checkGoals)
           ? newGoalHits(next, now).toList()
           : <GoalHit>[];
       final unlocked = <BadgeDefinition, BadgeProgress>{};
-      final marks = announce
+      final marks = changed && announce
           ? _newAchievements(previous, next, unlocked)
           : <BadgeAnnouncement>[];
       if (marks.isNotEmpty || hits.isNotEmpty) {
@@ -243,12 +252,25 @@ class FlipController extends ChangeNotifier {
         );
       }
       try {
-        await _store.save(next, kind: kind, redactPlayerId: redactPlayerId);
+        if (videoChanges.isNotEmpty) {
+          final store = _store;
+          if (store is! VideoCreditStore) {
+            throw const CaptureException(CaptureIssue.storage);
+          }
+          await (store as VideoCreditStore).saveVideoCredits(
+            next,
+            videoChanges,
+            changed: changed,
+          );
+        } else {
+          await _store.save(next, kind: kind, redactPlayerId: redactPlayerId);
+        }
       } on SnapshotConflict catch (conflict) {
         _data = conflict.latest;
         if (!_disposed) notifyListeners();
         rethrow;
       }
+      if (!changed) return;
       _data = next;
       if (_disposed) return;
       notifyListeners();

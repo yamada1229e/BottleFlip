@@ -187,8 +187,9 @@ Future<String> verifyBrowserCapture() async {
       (await library.inspect()).entries.length == 2,
       'Clip overwrote the source',
     );
-    await library.delete(clip.id);
-    await library.delete(video.id);
+    for (final saved in (await library.inspect()).entries) {
+      await library.delete(saved.id, expectedRevision: saved.storageRevision);
+    }
     check((await library.inspect()).entries.isEmpty, 'Video deletion failed');
     step = 'recording burned overlays';
     check(camera.supportsOverlay, 'Chrome did not offer recording overlays');
@@ -236,7 +237,11 @@ Future<String> verifyBrowserCapture() async {
       'Composited recording changed the reported dimensions or was empty',
     );
     await _inspectMovie(await library.play(burned.id), burned);
-    await library.delete(burned.id);
+    final savedBurned = (await library.inspect()).entries.single;
+    await library.delete(
+      burned.id,
+      expectedRevision: savedBurned.storageRevision,
+    );
 
     step = 'camera disconnect during microphone-enabled recording';
     await camera.open(const CameraOptions());
@@ -261,7 +266,11 @@ Future<String> verifyBrowserCapture() async {
       'Did not preserve the stopped recording',
     );
     await _inspectMovie(await library.play(disconnected.id), disconnected);
-    await library.delete(disconnected.id);
+    final savedDisconnected = (await library.inspect()).entries.single;
+    await library.delete(
+      disconnected.id,
+      expectedRevision: savedDisconnected.storageRevision,
+    );
 
     await camera.close();
     check(!camera.isOpen, 'Camera did not close');

@@ -1,12 +1,16 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:bottleflip/domain/models.dart';
+import 'package:bottleflip/services/backup_input.dart';
 import 'package:bottleflip/services/capture_ports.dart';
 import 'package:bottleflip/services/controller.dart';
 import 'package:bottleflip/services/judgment.dart';
+import 'package:bottleflip/services/snapshot.dart';
+import 'package:bottleflip/services/storage.dart';
 import 'package:bottleflip/services/vision.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'controller_test.dart' show MemoryStore;
@@ -123,6 +127,7 @@ Future<void> _settle() =>
     Future<void>.delayed(const Duration(milliseconds: 150));
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late FlipController controller;
   late MemoryStore store;
   late _Camera camera;
@@ -196,6 +201,149 @@ void main() {
       expect(controller.session, isNull);
       expect(store.data.sessions.single.end, SessionEnd.stopped);
       expect(store.data.records, hasLength(1));
+    },
+  );
+
+  test(
+    'a restored archive stays intact while a pending attempt is rescued',
+    () async {
+      final unrelated = FlipRecord(
+        id: 'unrelated',
+        at: DateTime.utc(2026),
+        sessionId: 'old',
+        playerId: null,
+        mode: CaptureMode.manual,
+        original: Outcome.miss,
+      );
+      var archive = FlipData(
+        records: [unrelated],
+        players: [const Player('replaced', 'Previous player', 0, 0)],
+      ).encode();
+      var quotaFailure = false;
+      var captureWrites = 0;
+      LocalFlipStore open({bool capture = false}) => LocalFlipStore(
+        read: () async => SnapshotRead(archive, archive),
+        persist: (next, expected) async {
+          if (capture) {
+            captureWrites++;
+            if (quotaFailure) throw StateError('Test storage unavailable');
+          }
+          if (expected != archive) return false;
+          archive = next;
+          return true;
+        },
+      );
+      final captureStore = open(capture: true);
+      final active = FlipController(
+        store: captureStore,
+        data: await captureStore.load(),
+        camera: camera,
+        ble: _Ble(),
+        inference: model,
+      );
+      addTearDown(active.dispose);
+      final log = await active.startSelected(
+        CapturePreference.camera,
+        null,
+        plan: const SessionPlan(kind: SessionKind.versus),
+        competitors: const [
+          Competitor('a', 'Previous player', 0, playerId: 'replaced'),
+          Competitor('b', 'Guest', 1),
+        ],
+      );
+      quotaFailure = true;
+      model.scriptedFlight = 0;
+      camera.streamFrames = true;
+      final deadline = Stopwatch()..start();
+      while (!active.captureSaveFailed && deadline.elapsed.inSeconds < 4) {
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      }
+      expect(active.captureSaveFailed, isTrue);
+      expect(active.currentCompetitor!.id, 'a');
+
+      final restorer = open();
+      await restorer.load();
+      await restorer.save(
+        FlipData(players: [const Player('current', 'Restored player', 0, 0)]),
+        kind: SnapshotWrite.restore,
+      );
+      final untouched = archive;
+      quotaFailure = false;
+      final conflict = throwsA(isA<CaptureSessionConflict>());
+      await expectLater(active.retryCaptureSave(), conflict);
+      expect(active.captureSaveConflict, isTrue);
+      expect(active.captureSavePending, isTrue);
+      expect(active.data.players.single.id, 'current');
+      expect(active.data.records, isEmpty);
+      final attempts = captureWrites;
+      await expectLater(active.retryCaptureSave(), conflict);
+      await expectLater(active.finish(), conflict);
+      expect(captureWrites, attempts);
+      expect(archive, untouched);
+      expect(active.closeConflictedCapture, throwsA(isA<CaptureException>()));
+
+      final folder = await Directory('.dart_tool')
+          .createTemp('capture-rescue-');
+      addTearDown(() => folder.delete(recursive: true));
+      const channel = MethodChannel('bottleflip/backup');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      var acceptExport = false;
+      FlipData? recovered;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'directory') return folder.path;
+        expect(call.method, 'export');
+        if (!acceptExport) return null;
+        recovered = await BackupStream.read(
+          File(call.arguments as String).openRead(),
+        );
+        return true;
+      });
+      expect(await active.exportUnsavedCapture(), BackupSaveResult.cancelled);
+      expect(active.captureRecovery, isNull);
+      expect(active.closeConflictedCapture, throwsA(isA<CaptureException>()));
+      acceptExport = true;
+      expect(await active.exportUnsavedCapture(), BackupSaveResult.saved);
+      final recovery = recovered!;
+      expect(recovery.sessions.single.id, log!.id);
+      expect(recovery.sessions.single.competitors.first.anonymous, isTrue);
+      expect(recovery.sessions.single.competitors.last.name, 'Guest');
+      expect(recovery.players, isEmpty);
+      expect(recovery.records.single.sessionId, log.id);
+      expect(recovery.records.single.original, Outcome.upright);
+      expect(recovery.records.single.evidence, isNotNull);
+      expect(recovery.records.single.playerId, isNull);
+      active.closeConflictedCapture();
+      expect(active.captureSavePending, isFalse);
+      expect(active.captureSaveConflict, isFalse);
+      expect(active.session, isNull);
+      expect(archive, untouched);
+      expect(restorer.loadPrevious().sessions.single.id, log.id);
+
+      camera.streamFrames = false;
+      final next = await active.startSelected(CapturePreference.camera, null);
+      expect(next!.id, isNot(log.id));
+      expect((await open().load()).sessions.single.id, next.id);
+      expect((await open().load()).records, isEmpty);
+
+      // An unrelated write can observe the restored generation before the
+      // capture operation is staged. Preserve the local session in that case.
+      final secondRestorer = open();
+      await secondRestorer.load();
+      await secondRestorer.save(FlipData(), kind: SnapshotWrite.restore);
+      final secondArchive = archive;
+      await expectLater(
+        active.savePlayer(null, 'Unrelated edit', 0, 0),
+        throwsA(isA<SnapshotConflict>()),
+      );
+      expect(active.data.sessions, isEmpty);
+      await expectLater(active.finish(), conflict);
+      expect(await active.exportUnsavedCapture(), BackupSaveResult.saved);
+      expect(recovered!.sessions.single.id, next.id);
+      expect(recovered!.sessions.single.end, SessionEnd.stopped);
+      active.closeConflictedCapture();
+      expect(archive, secondArchive);
     },
   );
 
